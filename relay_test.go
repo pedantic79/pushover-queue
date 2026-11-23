@@ -34,7 +34,7 @@ func startRelaySender(t *testing.T, q *Queue, upstream string) {
 	t.Cleanup(func() { cancel(); <-done })
 }
 
-// leaf (Uptime Kuma posts here) -> mid -> root -> Pushover. Each message's
+// leaf (clients post here) -> mid -> root -> Pushover. Each message's
 // token and user come from the client and arrive at Pushover unchanged.
 func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	fake := &fakePushover{}
@@ -58,15 +58,20 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	leaf := (&Server{Queue: leafQ, Log: discard, Now: func() time.Time { return time.Unix(1700000000, 0) }}).Routes()
 	startRelaySender(t, leafQ, mid.URL)
 
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		leaf.ServeHTTP(rec, req)
+		return rec
+	}
+
 	midLink.cut.Store(true) // leaf is partitioned from mid
-	rec := httptest.NewRecorder()
-	leaf.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma", strings.NewReader(`{"msg":"x"}`)))
-	if rec.Code != 400 {
+	if rec := post(`{"message":"x"}`); rec.Code != 400 {
 		t.Fatalf("leaf accepted a message without token/user: %d %s", rec.Code, rec.Body)
 	}
 	for _, text := range []string{"a", "b", "c"} {
-		rec := httptest.NewRecorder()
-		leaf.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma?token=tok-"+text+"&user=usr-"+text, strings.NewReader(`{"msg":"`+text+`"}`)))
+		rec := post(`{"token":"tok-` + text + `","user":"usr-` + text + `","message":"` + text + `"}`)
 		if rec.Code != 200 {
 			t.Fatalf("leaf rejected %s: %d %s", text, rec.Code, rec.Body)
 		}
@@ -81,7 +86,7 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	waitFor(t, func() bool { return midQ.Count(pendingDir) == 3 })
 	midItem, _ := midQ.Peek()
 	if midItem.ID != leafItem.ID || !midItem.ReceivedAt.Equal(leafItem.ReceivedAt) ||
-		midItem.Source != "uptime-kuma" || midItem.Hops != 1 {
+		midItem.Source != "pushover" || midItem.Hops != 1 {
 		t.Fatalf("identity not kept across hop: leaf=%+v mid=%+v", leafItem.Message, midItem.Message)
 	}
 
@@ -104,7 +109,7 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 func TestRelayDuplicateIsStoredOnce(t *testing.T) {
 	q, _ := OpenQueue(t.TempDir())
 	h := (&Server{Queue: q, Log: discard, Now: time.Now}).Routes()
-	m := Message{ID: newID(), ReceivedAt: time.Now().Add(-time.Hour), Source: "uptime-kuma", Hops: 0}
+	m := Message{ID: newID(), ReceivedAt: time.Now().Add(-time.Hour), Source: "pushover", Hops: 0}
 	for i := 0; i < 2; i++ { // the second is a retry after a lost response
 		req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader(`{"token":"t","user":"u","message":"hi"}`))
 		req.Header.Set("Content-Type", "application/json")

@@ -29,7 +29,6 @@ type Server struct {
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /1/messages.json", s.handlePushover)
-	mux.HandleFunc("POST /uptime-kuma", s.handleUptimeKuma)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte("ok\n"))
 	})
@@ -127,78 +126,6 @@ func checkRequired(get func(string) string) string {
 		return "missing required field(s): " + strings.Join(missing, ", ")
 	}
 	return ""
-}
-
-// kumaPayload is Uptime Kuma's default Webhook (application/json) body.
-type kumaPayload struct {
-	Msg       string `json:"msg"`
-	Heartbeat *struct {
-		Status        int    `json:"status"`
-		Timezone      string `json:"timezone"`
-		LocalDateTime string `json:"localDateTime"`
-	} `json:"heartbeat"`
-	Monitor *struct {
-		ID int `json:"id"`
-	} `json:"monitor"`
-}
-
-const kumaUp = 1
-
-// handleUptimeKuma accepts Uptime Kuma's Webhook notification and turns it
-// into the same Pushover message Uptime Kuma's own Pushover provider sends.
-//
-// Query parameters: token, user (required), sound_up (sound for UP events), base_url (adds a link to the monitor), and
-// any other Pushover parameter (priority, sound, title, device, ttl, ...),
-// which is passed through as-is.
-func (s *Server) handleUptimeKuma(w http.ResponseWriter, r *http.Request) {
-	id := newID()
-	var p kumaPayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&p); err != nil {
-		pushoverError(w, http.StatusBadRequest, id, "invalid Uptime Kuma webhook JSON: "+err.Error())
-		return
-	}
-	q := r.URL.Query()
-	now := s.Now()
-
-	fields := map[string]any{}
-	for k, v := range q {
-		switch k {
-		case "sound_up", "base_url":
-		default:
-			fields[k] = v[0]
-		}
-	}
-	get := func(k string) string { v, _ := fields[k].(string); return v }
-
-	message := p.Msg
-	if hb := p.Heartbeat; hb != nil {
-		if hb.Status == kumaUp && q.Get("sound_up") != "" {
-			fields["sound"] = q.Get("sound_up")
-		}
-		message += fmt.Sprintf("\n<b>Time (%s)</b>: %s", hb.Timezone, hb.LocalDateTime)
-	}
-	fields["message"] = message
-	fields["html"] = 1
-	fields["timestamp"] = now.Unix()
-	if base := q.Get("base_url"); base != "" && p.Monitor != nil {
-		fields["url"] = fmt.Sprintf("%s/dashboard/%d", strings.TrimRight(base, "/"), p.Monitor.ID)
-		fields["url_title"] = "Link to Monitor"
-	}
-	if get("priority") == "2" { // emergency priority requires retry/expire
-		if get("retry") == "" {
-			fields["retry"] = "30"
-		}
-		if get("expire") == "" {
-			fields["expire"] = "3600"
-		}
-	}
-	if msg := checkRequired(get); msg != "" {
-		pushoverError(w, http.StatusBadRequest, id, msg)
-		return
-	}
-
-	body, _ := json.Marshal(fields)
-	s.enqueue(w, Message{ID: id, ReceivedAt: now, Source: "uptime-kuma", ContentType: "application/json", Body: body})
 }
 
 func (s *Server) enqueue(w http.ResponseWriter, m Message) {

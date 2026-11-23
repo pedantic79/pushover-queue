@@ -102,32 +102,6 @@ back, each node drains its backlog to its parent, oldest first.
 
 ## Endpoints
 
-### `POST /uptime-kuma` (Uptime Kuma Webhook)
-
-Uptime Kuma's Pushover provider has `https://api.pushover.net` hard-coded, so
-it can't be pointed at a proxy. Use Uptime Kuma's **Webhook** notification
-type instead. This endpoint takes its default JSON payload
-(`{heartbeat, monitor, msg}`) and builds the same message the built-in Pushover
-provider would: the `Time (tz): …` line, `html=1`, the up-sound, and the
-monitor link.
-
-In Uptime Kuma, choose Notification type **Webhook**:
-
-- **Post URL**: `http://pushover-queue:8080/uptime-kuma?token=APP_TOKEN&user=USER_KEY&priority=1&sound=siren&sound_up=magic`
-- **Request Body**: `application/json` (the default preset)
-
-Query parameters:
-
-| Parameter | Meaning |
-|---|---|
-| `token`, `user` | Pushover app token and user key. Required. |
-| `sound_up` | Sound to use for UP events (same as the built-in provider's "Up sound"). |
-| `base_url` | Your Uptime Kuma URL, e.g. `https://status.example.com`. Adds a "Link to Monitor". |
-| anything else | Passed through to Pushover unchanged: `priority`, `sound`, `title`, `device`, `ttl`, `retry`, `expire`, … |
-
-With `priority=2` (emergency), `retry=30` and `expire=3600` are filled in
-unless you set them.
-
 ### `POST /1/messages.json` (Pushover API drop-in)
 
 Same request and response format as the real Pushover API. JSON, form, and
@@ -135,7 +109,38 @@ multipart bodies are all accepted; multipart (attachments) is forwarded
 byte-for-byte. Point any client that lets you change the Pushover URL at
 `http://pushover-queue:8080/1/messages.json`. Requests missing
 `token`/`user`/`message` are rejected immediately with `400`, so the queue
-doesn't fill with messages that can never be delivered.
+doesn't fill with messages that can never be delivered. Fields must be in the
+body; query parameters are ignored.
+
+#### Uptime Kuma
+
+Uptime Kuma's Pushover provider has `https://api.pushover.net` hard-coded, so
+it can't be pointed at a proxy. Use its **Webhook** notification type with a
+custom body that builds the Pushover request itself:
+
+- **Post URL**: `http://pushover-queue:8080/1/messages.json`
+- **Request Body**: Custom Body
+- **Additional Headers**: `{"Content-Type": "application/json"}`
+- **Custom Body**:
+
+  ```liquid
+  {
+    "token": "APP_TOKEN",
+    "user": "USER_KEY",
+    "message": {{ msg | json }},
+    "priority": 1,
+    "sound": "{% if heartbeatJSON.status == 1 %}magic{% else %}siren{% endif %}"
+  }
+  ```
+
+`{{ msg | json }}` outputs the message as a quoted, escaped JSON string; a
+plain `"{{ msg }}"` breaks on alerts that contain quotes or newlines. The
+`if` picks the sound for UP and DOWN events (the Test button sends no
+heartbeat, so it gets the DOWN sound). To link to the monitor, add
+`"url": "https://status.example.com/dashboard/{{ monitorJSON.id }}"`. Any
+other Pushover parameter (`title`, `device`, `ttl`, `html`, …) can be added
+the same way; with `"priority": 2` (emergency), also set `retry` and
+`expire`. The time of the alert is kept by the `timestamp` added on receipt.
 
 ### `GET /status`, `GET /healthz`
 

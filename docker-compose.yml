@@ -19,7 +19,7 @@ services:
   # uptime-kuma:
   #   image: louislam/uptime-kuma:2
   #   ...
-  #   Notification: Webhook -> http://pushover-queue:8080/uptime-kuma?user=...&token=...
+  #   Notification: Webhook -> http://pushover-queue:8080/1/messages.json (Custom Body, see README)
 
 volumes:
   pushover-queue-data:

@@ -27,7 +27,7 @@ const (
 	// When the first hop received the message (RFC 3339), so MAX_AGE and the
 	// logged delay are measured end to end.
 	hdrReceivedAt = "X-Pushover-Queue-Received-At"
-	// The endpoint the message originally arrived on (e.g. "uptime-kuma").
+	// The endpoint the message originally arrived on (e.g. "pushover").
 	hdrSource = "X-Pushover-Queue-Source"
 )
 

@@ -187,38 +187,6 @@ func TestRejectedMessageIsSetAside(t *testing.T) {
 	}
 }
 
-func TestUptimeKumaWebhook(t *testing.T) {
-	q, _ := OpenQueue(t.TempDir())
-	srv := &Server{Queue: q, Log: discard, Now: func() time.Time { return time.Unix(1700000000, 0) }}
-	h := srv.Routes()
-
-	body := `{"msg":"[web] [✅ Up] 200 - OK","heartbeat":{"status":1,"timezone":"Europe/London","localDateTime":"2026-11-23 10:00:00"},"monitor":{"id":7,"name":"web"}}`
-	qs := url.Values{"token": {"t1"}, "user": {"u1"}, "priority": {"2"}, "sound": {"siren"}, "sound_up": {"magic"}, "base_url": {"http://kuma:3001/"}}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma?"+qs.Encode(), strings.NewReader(body)))
-	if rec.Code != 200 {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body)
-	}
-
-	it, _ := q.Peek()
-	var m map[string]any
-	json.Unmarshal(it.Body, &m)
-	want := map[string]any{
-		"token": "t1", "user": "u1", "priority": "2", "sound": "magic",
-		"retry": "30", "expire": "3600", "html": float64(1), "timestamp": float64(1700000000),
-		"url": "http://kuma:3001/dashboard/7", "url_title": "Link to Monitor",
-		"message": "[web] [✅ Up] 200 - OK\n<b>Time (Europe/London)</b>: 2026-11-23 10:00:00",
-	}
-	for k, v := range want {
-		if m[k] != v {
-			t.Errorf("%s = %#v, want %#v", k, m[k], v)
-		}
-	}
-	if _, ok := m["sound_up"]; ok {
-		t.Error("sound_up leaked into Pushover request")
-	}
-}
-
 func TestPushoverEndpoint(t *testing.T) {
 	q, _ := OpenQueue(t.TempDir())
 	h := (&Server{Queue: q, Log: discard, Now: func() time.Time { return time.Unix(42, 0) }}).Routes()
