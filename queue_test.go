@@ -88,6 +88,7 @@ type fakePushover struct {
 	down     bool
 	reject   map[string]bool
 	received []string
+	creds    []string // "token/user" of each delivered message
 }
 
 func (f *fakePushover) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +108,9 @@ func (f *fakePushover) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.received = append(f.received, text)
+	tok, _ := m["token"].(string)
+	usr, _ := m["user"].(string)
+	f.creds = append(f.creds, tok+"/"+usr)
 	w.Write([]byte(`{"status":1,"request":"x"}`))
 }
 
@@ -185,11 +189,11 @@ func TestRejectedMessageIsSetAside(t *testing.T) {
 
 func TestUptimeKumaWebhook(t *testing.T) {
 	q, _ := OpenQueue(t.TempDir())
-	srv := &Server{Queue: q, DefaultTok: "envtoken", Log: discard, Now: func() time.Time { return time.Unix(1700000000, 0) }}
+	srv := &Server{Queue: q, Log: discard, Now: func() time.Time { return time.Unix(1700000000, 0) }}
 	h := srv.Routes()
 
 	body := `{"msg":"[web] [✅ Up] 200 - OK","heartbeat":{"status":1,"timezone":"Europe/London","localDateTime":"2026-11-23 10:00:00"},"monitor":{"id":7,"name":"web"}}`
-	qs := url.Values{"user": {"u1"}, "priority": {"2"}, "sound": {"siren"}, "sound_up": {"magic"}, "base_url": {"http://kuma:3001/"}}
+	qs := url.Values{"token": {"t1"}, "user": {"u1"}, "priority": {"2"}, "sound": {"siren"}, "sound_up": {"magic"}, "base_url": {"http://kuma:3001/"}}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma?"+qs.Encode(), strings.NewReader(body)))
 	if rec.Code != 200 {
@@ -200,7 +204,7 @@ func TestUptimeKumaWebhook(t *testing.T) {
 	var m map[string]any
 	json.Unmarshal(it.Body, &m)
 	want := map[string]any{
-		"token": "envtoken", "user": "u1", "priority": "2", "sound": "magic",
+		"token": "t1", "user": "u1", "priority": "2", "sound": "magic",
 		"retry": "30", "expire": "3600", "html": float64(1), "timestamp": float64(1700000000),
 		"url": "http://kuma:3001/dashboard/7", "url_title": "Link to Monitor",
 		"message": "[web] [✅ Up] 200 - OK\n<b>Time (Europe/London)</b>: 2026-11-23 10:00:00",
@@ -217,19 +221,21 @@ func TestUptimeKumaWebhook(t *testing.T) {
 
 func TestPushoverEndpoint(t *testing.T) {
 	q, _ := OpenQueue(t.TempDir())
-	h := (&Server{Queue: q, DefaultUser: "envuser", Log: discard, Now: func() time.Time { return time.Unix(42, 0) }}).Routes()
+	h := (&Server{Queue: q, Log: discard, Now: func() time.Time { return time.Unix(42, 0) }}).Routes()
 
-	// Missing token: rejected up front instead of dead-lettered later.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader("message=hi"))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	h.ServeHTTP(rec, req)
-	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "token") {
-		t.Fatalf("missing token: %d %s", rec.Code, rec.Body)
+	// Missing token or user: rejected up front instead of dead-lettered later.
+	for _, body := range []string{"user=u&message=hi", "token=t&message=hi"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.ServeHTTP(rec, req)
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "missing required") {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
 	}
 
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("POST", "/1/messages.json", strings.NewReader("token=t&message=hi"))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader("token=t&user=u&message=hi"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":1`) {
@@ -237,7 +243,7 @@ func TestPushoverEndpoint(t *testing.T) {
 	}
 	it, _ := q.Peek()
 	v, _ := url.ParseQuery(string(it.Body))
-	if v.Get("user") != "envuser" || v.Get("timestamp") != "42" || v.Get("message") != "hi" {
+	if v.Get("token") != "t" || v.Get("user") != "u" || v.Get("timestamp") != "42" || v.Get("message") != "hi" {
 		t.Fatalf("stored body = %s", it.Body)
 	}
 }

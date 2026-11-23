@@ -17,14 +17,11 @@ import (
 // Pushover attachments are limited to 5 MB; leave room for the other fields.
 const maxBodyBytes = 6 << 20
 
+// Server never supplies or changes token and user: the client that sends a
+// message decides which app and recipient it goes to, and those values travel
+// unchanged in the stored body through every relay to Pushover.
 type Server struct {
-	Queue       *Queue
-	DefaultTok  string
-	DefaultUser string
-	// Relay is set when this instance forwards to an upstream
-	// pushover-queue. token and user are then optional: the upstream fills
-	// in its own defaults, so credentials can live only at the root.
-	Relay bool
+	Queue *Queue
 	Log   *slog.Logger
 	Now   func() time.Time
 }
@@ -79,8 +76,7 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		get := func(k string) string { v, _ := fields[k].(string); return v }
-		set := func(k, v string) { fields[k] = v }
-		if msg := s.prepare(get, set); msg != "" {
+		if msg := checkRequired(get); msg != "" {
 			pushoverError(w, http.StatusBadRequest, id, msg)
 			return
 		}
@@ -95,7 +91,7 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 			pushoverError(w, http.StatusBadRequest, id, "invalid form body: "+err.Error())
 			return
 		}
-		if msg := s.prepare(fields.Get, fields.Set); msg != "" {
+		if msg := checkRequired(fields.Get); msg != "" {
 			pushoverError(w, http.StatusBadRequest, id, msg)
 			return
 		}
@@ -118,21 +114,11 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 	s.enqueue(w, m)
 }
 
-// prepare fills token/user from the configured defaults and checks the
-// required fields, returning an error message if any are missing.
-func (s *Server) prepare(get func(string) string, set func(string, string)) string {
-	if get("token") == "" && s.DefaultTok != "" {
-		set("token", s.DefaultTok)
-	}
-	if get("user") == "" && s.DefaultUser != "" {
-		set("user", s.DefaultUser)
-	}
-	required := []string{"token", "user", "message"}
-	if s.Relay {
-		required = []string{"message"}
-	}
+// checkRequired returns an error message if a field Pushover requires is
+// missing, so such a message is refused instead of queued and failed later.
+func checkRequired(get func(string) string) string {
 	var missing []string
-	for _, k := range required {
+	for _, k := range []string{"token", "user", "message"} {
 		if get(k) == "" {
 			missing = append(missing, k)
 		}
@@ -161,8 +147,7 @@ const kumaUp = 1
 // handleUptimeKuma accepts Uptime Kuma's Webhook notification and turns it
 // into the same Pushover message Uptime Kuma's own Pushover provider sends.
 //
-// Query parameters: token, user (fall back to PUSHOVER_TOKEN/PUSHOVER_USER),
-// sound_up (sound for UP events), base_url (adds a link to the monitor), and
+// Query parameters: token, user (required), sound_up (sound for UP events), base_url (adds a link to the monitor), and
 // any other Pushover parameter (priority, sound, title, device, ttl, ...),
 // which is passed through as-is.
 func (s *Server) handleUptimeKuma(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +169,6 @@ func (s *Server) handleUptimeKuma(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	get := func(k string) string { v, _ := fields[k].(string); return v }
-	set := func(k, v string) { fields[k] = v }
 
 	message := p.Msg
 	if hb := p.Heartbeat; hb != nil {
@@ -208,7 +192,7 @@ func (s *Server) handleUptimeKuma(w http.ResponseWriter, r *http.Request) {
 			fields["expire"] = "3600"
 		}
 	}
-	if msg := s.prepare(get, set); msg != "" {
+	if msg := checkRequired(get); msg != "" {
 		pushoverError(w, http.StatusBadRequest, id, msg)
 		return
 	}

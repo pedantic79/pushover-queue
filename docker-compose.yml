@@ -4,9 +4,7 @@ services:
     image: pushover-queue
     restart: unless-stopped
     environment:
-      # Defaults used when a request omits token/user (optional).
-      PUSHOVER_TOKEN: ${PUSHOVER_TOKEN:-}
-      PUSHOVER_USER: ${PUSHOVER_USER:-}
+      # token and user come from each request; there are no defaults.
       # SEND_INTERVAL: 0s  # optional minimum gap between requests (burst pacing)
       # RETRY_MIN: 5s
       # RETRY_MAX: 60s

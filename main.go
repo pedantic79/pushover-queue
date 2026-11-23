@@ -25,8 +25,6 @@ type config struct {
 	DataDir      string
 	APIURL       string
 	UpstreamURL  string // relay mode: another pushover-queue to forward to
-	Token        string
-	User         string
 	MinBackoff   time.Duration
 	MaxBackoff   time.Duration
 	MaxAge       time.Duration
@@ -41,8 +39,6 @@ func loadConfig() (config, error) {
 		DataDir:     env("DATA_DIR", "/data"),
 		APIURL:      env("PUSHOVER_API_URL", defaultAPIURL),
 		UpstreamURL: os.Getenv("UPSTREAM_URL"),
-		Token:       os.Getenv("PUSHOVER_TOKEN"),
-		User:        os.Getenv("PUSHOVER_USER"),
 	}
 	var errs []error
 	dur := func(key, def string) time.Duration {
@@ -129,9 +125,8 @@ func main() {
 	go func() { sender.Run(ctx); close(senderDone) }()
 
 	srv := &http.Server{
-		Addr: cfg.ListenAddr,
-		Handler: (&Server{Queue: q, DefaultTok: cfg.Token, DefaultUser: cfg.User, Relay: cfg.UpstreamURL != "",
-			Log: log, Now: time.Now}).Routes(),
+		Addr:              cfg.ListenAddr,
+		Handler:           (&Server{Queue: q, Log: log, Now: time.Now}).Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -141,6 +136,11 @@ func main() {
 		srv.Shutdown(shutdownCtx)
 	}()
 
+	for _, k := range []string{"PUSHOVER_TOKEN", "PUSHOVER_USER"} {
+		if os.Getenv(k) != "" {
+			log.Warn(k + " is ignored: clients must send token and user with each message")
+		}
+	}
 	log.Info("started", "listen", cfg.ListenAddr, "data_dir", cfg.DataDir, "send_to", cfg.APIURL,
 		"relay", cfg.UpstreamURL != "", "pending", q.Count(pendingDir), "failed", q.Count(failedDir))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

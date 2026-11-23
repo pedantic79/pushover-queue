@@ -23,6 +23,7 @@ are lost.
 |---|---|
 | Durability | Each message is one JSON file. It is written to `tmp/`, fsynced, renamed into `pending/`, and the directory is fsynced. Only then does the client get `200`. A crash before that point means the client got an error (or nothing) and can retry. |
 | Ordering | File names are a zero-padded, increasing sequence number, assigned under a lock. One sender always delivers the oldest file first. It does not move on until that message is delivered or permanently rejected (head-of-line blocking is deliberate). On restart, numbering continues from the highest existing file. |
+| Credentials | `token` and `user` always come from the client. They are stored in the queued message exactly as sent, and forwarded unchanged through every relay to Pushover. The service has no default token or user, so a request without both is rejected with `400`. Messages to different apps and recipients can share one queue. |
 | Original time | A `timestamp` (the time the message was received) is added if the client didn't set one. Pushover then shows when the event actually happened, not when the network came back. |
 | Retry policy | Network errors, timeouts, and 5xx are retried with exponential backoff from `RETRY_MIN` (5s, the minimum Pushover allows) up to `RETRY_MAX` (60s). Delivery resumes within about a minute of the network returning. |
 | Rate limiting | See [Rate limiting](#rate-limiting). |
@@ -74,12 +75,11 @@ back, each node drains its backlog to its parent, oldest first.
   its parent, so however many messages a flood produces, only the root holds a
   connection to Pushover. The `RETRY_MIN` ≥ 5s rule only applies when sending
   to Pushover itself.
-- **Credentials only at the root.** On a relay, `token` and `user` are
-  optional. If a relay has `PUSHOVER_TOKEN`/`PUSHOVER_USER` set it still fills
-  them in. Otherwise each hop leaves them out and the root's defaults apply.
-  A message that has neither is rejected by the root and ends up in the
-  relay's `failed/` with the reason. (Without relay mode, it is rejected with
-  `400` when it arrives.)
+- **Credentials come from the client.** `token` and `user` are required at
+  the first node, the same as without relay mode. They are part of the
+  stored body, so every hop forwards them unchanged, and the root sends to
+  Pushover with exactly what the client sent. No node needs any credentials
+  of its own.
 - **Message identity is kept across hops.** The relay sends
   `X-Pushover-Queue-Id`, `-Hops`, `-Received-At` and `-Source` headers. The
   parent keeps the original ID (logs can be matched across nodes), the
@@ -120,7 +120,7 @@ Query parameters:
 
 | Parameter | Meaning |
 |---|---|
-| `token`, `user` | Pushover app token and user key. If omitted, `PUSHOVER_TOKEN` / `PUSHOVER_USER` are used. |
+| `token`, `user` | Pushover app token and user key. Required. |
 | `sound_up` | Sound to use for UP events (same as the built-in provider's "Up sound"). |
 | `base_url` | Your Uptime Kuma URL, e.g. `https://status.example.com`. Adds a "Link to Monitor". |
 | anything else | Passed through to Pushover unchanged: `priority`, `sound`, `title`, `device`, `ttl`, `retry`, `expire`, … |
@@ -148,7 +148,6 @@ image's `HEALTHCHECK` (`/pushover-queue healthcheck`).
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | |
 | `DATA_DIR` | `/data` | Mount a volume here. |
-| `PUSHOVER_TOKEN`, `PUSHOVER_USER` | – | Defaults when a request doesn't include them. |
 | `SEND_INTERVAL` | `0s` (off) | Minimum time between the start of two requests (optional burst pacing). |
 | `RETRY_MIN` / `RETRY_MAX` | `5s` / `60s` | Backoff range. `RETRY_MIN` must be ≥ 5s for the real API. |
 | `SEND_TIMEOUT` | `20s` | Per delivery attempt. |
@@ -170,9 +169,12 @@ The container runs as uid 65532. A named volume (as in `docker-compose.yml`)
 gets the right ownership automatically. If you use a bind mount instead, run
 `chown 65532:65532 ./data` first.
 
-The service has no authentication. Anyone who can reach it can send
-notifications using the default token/user. Keep it on a private Docker
-network, or leave the port unpublished, as the compose file does.
+The service has no authentication. It holds no credentials of its own, so a
+caller can only send with a token and user key it already has. A caller can
+still fill the disk or delay other messages, though. Keep it on a private
+Docker network, or leave the port unpublished, as the compose file does.
+Queued messages, including their `token` and `user`, are stored in plain
+text under `/data`.
 
 ### Inspecting and replaying
 

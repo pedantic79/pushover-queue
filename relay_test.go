@@ -34,36 +34,41 @@ func startRelaySender(t *testing.T, q *Queue, upstream string) {
 	t.Cleanup(func() { cancel(); <-done })
 }
 
-// leaf (Uptime Kuma posts here) -> mid -> root -> Pushover. Credentials are
-// configured only on the root.
+// leaf (Uptime Kuma posts here) -> mid -> root -> Pushover. Each message's
+// token and user come from the client and arrive at Pushover unchanged.
 func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	fake := &fakePushover{}
 	api := httptest.NewServer(fake)
 	defer api.Close()
 
 	rootQ, _ := OpenQueue(t.TempDir())
-	rootLink := &partition{next: (&Server{Queue: rootQ, DefaultTok: "tok", DefaultUser: "usr", Log: discard, Now: time.Now}).Routes()}
+	rootLink := &partition{next: (&Server{Queue: rootQ, Log: discard, Now: time.Now}).Routes()}
 	root := httptest.NewServer(rootLink)
 	defer root.Close()
 	startSender(t, rootQ, api.URL)
 
 	midQ, _ := OpenQueue(t.TempDir())
-	midLink := &partition{next: (&Server{Queue: midQ, Relay: true, Log: discard, Now: time.Now}).Routes()}
+	midLink := &partition{next: (&Server{Queue: midQ, Log: discard, Now: time.Now}).Routes()}
 	mid := httptest.NewServer(midLink)
 	defer mid.Close()
 	rootLink.cut.Store(true) // hold messages at mid until we've inspected them
 	startRelaySender(t, midQ, root.URL)
 
 	leafQ, _ := OpenQueue(t.TempDir())
-	leaf := (&Server{Queue: leafQ, Relay: true, Log: discard, Now: func() time.Time { return time.Unix(1700000000, 0) }}).Routes()
+	leaf := (&Server{Queue: leafQ, Log: discard, Now: func() time.Time { return time.Unix(1700000000, 0) }}).Routes()
 	startRelaySender(t, leafQ, mid.URL)
 
 	midLink.cut.Store(true) // leaf is partitioned from mid
+	rec := httptest.NewRecorder()
+	leaf.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma", strings.NewReader(`{"msg":"x"}`)))
+	if rec.Code != 400 {
+		t.Fatalf("leaf accepted a message without token/user: %d %s", rec.Code, rec.Body)
+	}
 	for _, text := range []string{"a", "b", "c"} {
 		rec := httptest.NewRecorder()
-		leaf.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma", strings.NewReader(`{"msg":"`+text+`"}`)))
+		leaf.ServeHTTP(rec, httptest.NewRequest("POST", "/uptime-kuma?token=tok-"+text+"&user=usr-"+text, strings.NewReader(`{"msg":"`+text+`"}`)))
 		if rec.Code != 200 {
-			t.Fatalf("leaf rejected %s without credentials: %d %s", text, rec.Code, rec.Body)
+			t.Fatalf("leaf rejected %s: %d %s", text, rec.Code, rec.Body)
 		}
 	}
 	time.Sleep(50 * time.Millisecond)
@@ -84,6 +89,12 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	waitFor(t, func() bool { return len(fake.got()) == 3 })
 	if got := strings.Join(fake.got(), ","); got != "a,b,c" {
 		t.Fatalf("order = %s", got)
+	}
+	fake.mu.Lock()
+	creds := strings.Join(fake.creds, ",")
+	fake.mu.Unlock()
+	if creds != "tok-a/usr-a,tok-b/usr-b,tok-c/usr-c" {
+		t.Fatalf("credentials at Pushover = %s", creds)
 	}
 	if leafQ.Count(failedDir)+midQ.Count(failedDir)+rootQ.Count(failedDir) != 0 {
 		t.Fatal("unexpected failures")
