@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -328,5 +329,48 @@ func TestOnlyPushoverSuccessCountsAsDelivered(t *testing.T) {
 				t.Errorf("outcome = %v (%s), want %v", got.outcome, got.reason, tc.want)
 			}
 		})
+	}
+}
+
+func TestBurstReusesOneConnection(t *testing.T) {
+	var mu sync.Mutex
+	conns, inFlight, maxInFlight := 0, 0, 0
+	api := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		maxInFlight = max(maxInFlight, inFlight)
+		mu.Unlock()
+		time.Sleep(time.Millisecond)
+		w.Write([]byte(`{"status":1,"request":"x"}`))
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+	}))
+	api.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			mu.Lock()
+			conns++
+			mu.Unlock()
+		}
+	}
+	api.Start()
+	defer api.Close()
+
+	q, _ := OpenQueue(t.TempDir())
+	const n = 20 // a flood of alerts
+	for i := 0; i < n; i++ {
+		q.Enqueue(msg(fmt.Sprint(i)))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &Sender{Queue: q, Client: newClient(time.Second), APIURL: api.URL,
+		MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond, Log: discard}
+	go s.Run(ctx)
+
+	waitFor(t, func() bool { return q.Count(pendingDir) == 0 })
+	mu.Lock()
+	defer mu.Unlock()
+	if conns != 1 || maxInFlight != 1 {
+		t.Fatalf("%d messages used %d connections, %d concurrent requests; want 1 and 1", n, conns, maxInFlight)
 	}
 }

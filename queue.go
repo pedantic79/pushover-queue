@@ -25,6 +25,9 @@ type Message struct {
 	Source      string    `json:"source"`
 	ContentType string    `json:"content_type"`
 	Body        []byte    `json:"body"`
+	// Hops is how many pushover-queue relays this message has already passed
+	// through before reaching this one (0 = received from a client).
+	Hops int `json:"hops,omitempty"`
 }
 
 // Item is a Message read back from the queue, tied to its file.
@@ -45,7 +48,17 @@ type Queue struct {
 	mu     sync.Mutex
 	seq    uint64
 	notify chan struct{}
+
+	// seen holds the IDs of relayed messages accepted in the last
+	// dedupWindow, so a retry from a downstream relay whose previous attempt
+	// was stored but not acknowledged (e.g. the link dropped mid-response)
+	// is not queued twice. Kept in memory only.
+	seen      map[string]time.Time
+	lastPrune time.Time
 }
+
+// How long relayed message IDs are remembered for de-duplication.
+const dedupWindow = 24 * time.Hour
 
 func OpenQueue(dir string) (*Queue, error) {
 	for _, d := range []string{pendingDir, failedDir, tmpDir} {
@@ -62,7 +75,7 @@ func OpenQueue(dir string) (*Queue, error) {
 		_ = os.Remove(filepath.Join(dir, tmpDir, e.Name()))
 	}
 
-	q := &Queue{dir: dir, notify: make(chan struct{}, 1)}
+	q := &Queue{dir: dir, notify: make(chan struct{}, 1), seen: map[string]time.Time{}}
 	// Continue numbering after the highest existing file so new messages sort
 	// after old ones and never collide with dead-lettered names.
 	for _, sub := range []string{pendingDir, failedDir} {
@@ -96,13 +109,41 @@ func (q *Queue) list(sub string) ([]string, error) {
 
 // Enqueue durably appends m to the tail of the queue.
 func (q *Queue) Enqueue(m Message) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.enqueueLocked(m)
+}
+
+// EnqueueOnce is Enqueue, except that a message whose ID was already accepted
+// through EnqueueOnce within dedupWindow is skipped and reported as a
+// duplicate.
+func (q *Queue) EnqueueOnce(m Message) (dup bool, err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := time.Now()
+	if t, ok := q.seen[m.ID]; ok && now.Sub(t) < dedupWindow {
+		return true, nil
+	}
+	if err := q.enqueueLocked(m); err != nil {
+		return false, err
+	}
+	if now.Sub(q.lastPrune) > time.Hour {
+		for id, t := range q.seen {
+			if now.Sub(t) >= dedupWindow {
+				delete(q.seen, id)
+			}
+		}
+		q.lastPrune = now
+	}
+	q.seen[m.ID] = now
+	return false, nil
+}
+
+func (q *Queue) enqueueLocked(m Message) error {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	q.seq++
 	name := fmt.Sprintf("%020d.json", q.seq)
 	tmp := filepath.Join(q.dir, tmpDir, name)

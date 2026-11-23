@@ -21,8 +21,12 @@ type Server struct {
 	Queue       *Queue
 	DefaultTok  string
 	DefaultUser string
-	Log         *slog.Logger
-	Now         func() time.Time
+	// Relay is set when this instance forwards to an upstream
+	// pushover-queue. token and user are then optional: the upstream fills
+	// in its own defaults, so credentials can live only at the root.
+	Relay bool
+	Log   *slog.Logger
+	Now   func() time.Time
 }
 
 func (s *Server) Routes() http.Handler {
@@ -46,14 +50,26 @@ func (s *Server) Routes() http.Handler {
 // received; multipart bodies (attachments) are forwarded byte-for-byte.
 func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 	id := newID()
+	now := s.Now()
+	m := Message{ID: id, ReceivedAt: now, Source: "pushover"}
+	relay, fromRelay, err := parseRelayHeaders(r.Header, now)
+	if err != nil {
+		pushoverError(w, http.StatusBadRequest, id, err.Error())
+		return
+	}
+	if fromRelay {
+		m.Hops, m.ReceivedAt, m.Source = relay.hops, relay.receivedAt, relay.source
+		if relay.id != "" {
+			m.ID = relay.id
+		}
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		pushoverError(w, http.StatusRequestEntityTooLarge, id, "request body too large")
+		pushoverError(w, http.StatusRequestEntityTooLarge, m.ID, "request body too large")
 		return
 	}
 	ct := r.Header.Get("Content-Type")
 	mediaType, _, _ := mime.ParseMediaType(ct)
-	now := s.Now()
 
 	switch mediaType {
 	case "application/json":
@@ -94,7 +110,12 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.enqueue(w, Message{ID: id, ReceivedAt: now, Source: "pushover", ContentType: ct, Body: body})
+	m.ContentType, m.Body = ct, body
+	if fromRelay && relay.id != "" {
+		s.enqueueOnce(w, m)
+		return
+	}
+	s.enqueue(w, m)
 }
 
 // prepare fills token/user from the configured defaults and checks the
@@ -106,8 +127,12 @@ func (s *Server) prepare(get func(string) string, set func(string, string)) stri
 	if get("user") == "" && s.DefaultUser != "" {
 		set("user", s.DefaultUser)
 	}
+	required := []string{"token", "user", "message"}
+	if s.Relay {
+		required = []string{"message"}
+	}
 	var missing []string
-	for _, k := range []string{"token", "user", "message"} {
+	for _, k := range required {
 		if get(k) == "" {
 			missing = append(missing, k)
 		}
@@ -198,7 +223,24 @@ func (s *Server) enqueue(w http.ResponseWriter, m Message) {
 		pushoverError(w, http.StatusInternalServerError, m.ID, "could not persist message")
 		return
 	}
-	s.Log.Info("queued", "id", m.ID, "source", m.Source)
+	s.Log.Info("queued", "id", m.ID, "source", m.Source, "hops", m.Hops)
+	writeJSON(w, http.StatusOK, map[string]any{"status": 1, "request": m.ID})
+}
+
+// enqueueOnce is enqueue for a message from a downstream relay, which may be
+// a retry of one already stored.
+func (s *Server) enqueueOnce(w http.ResponseWriter, m Message) {
+	dup, err := s.Queue.EnqueueOnce(m)
+	if err != nil {
+		s.Log.Error("enqueue failed", "id", m.ID, "err", err)
+		pushoverError(w, http.StatusInternalServerError, m.ID, "could not persist message")
+		return
+	}
+	if dup {
+		s.Log.Info("duplicate from relay, already queued", "id", m.ID, "source", m.Source, "hops", m.Hops)
+	} else {
+		s.Log.Info("queued", "id", m.ID, "source", m.Source, "hops", m.Hops)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": 1, "request": m.ID})
 }
 

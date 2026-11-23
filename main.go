@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -23,6 +24,7 @@ type config struct {
 	ListenAddr   string
 	DataDir      string
 	APIURL       string
+	UpstreamURL  string // relay mode: another pushover-queue to forward to
 	Token        string
 	User         string
 	MinBackoff   time.Duration
@@ -35,11 +37,12 @@ type config struct {
 
 func loadConfig() (config, error) {
 	c := config{
-		ListenAddr: env("LISTEN_ADDR", ":8080"),
-		DataDir:    env("DATA_DIR", "/data"),
-		APIURL:     env("PUSHOVER_API_URL", defaultAPIURL),
-		Token:      os.Getenv("PUSHOVER_TOKEN"),
-		User:       os.Getenv("PUSHOVER_USER"),
+		ListenAddr:  env("LISTEN_ADDR", ":8080"),
+		DataDir:     env("DATA_DIR", "/data"),
+		APIURL:      env("PUSHOVER_API_URL", defaultAPIURL),
+		UpstreamURL: os.Getenv("UPSTREAM_URL"),
+		Token:       os.Getenv("PUSHOVER_TOKEN"),
+		User:        os.Getenv("PUSHOVER_USER"),
 	}
 	var errs []error
 	dur := func(key, def string) time.Duration {
@@ -53,7 +56,20 @@ func loadConfig() (config, error) {
 	c.MaxBackoff = dur("RETRY_MAX", "60s")
 	c.MaxAge = dur("MAX_AGE", "0s")
 	c.SendTimeout = dur("SEND_TIMEOUT", "20s")
-	c.SendInterval = dur("SEND_INTERVAL", "1s")
+	// No pacing by default: Pushover limits concurrent connections, not
+	// request rate, and asks for sequential requests over one keep-alive
+	// connection, which is what the sender does (see newClient).
+	c.SendInterval = dur("SEND_INTERVAL", "0s")
+	if c.UpstreamURL != "" {
+		if os.Getenv("PUSHOVER_API_URL") != "" {
+			errs = append(errs, errors.New("set either UPSTREAM_URL or PUSHOVER_API_URL, not both"))
+		}
+		u, err := url.Parse(c.UpstreamURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("UPSTREAM_URL must be an http(s) URL like http://parent:8080, got %q", c.UpstreamURL))
+		}
+		c.APIURL = strings.TrimRight(c.UpstreamURL, "/") + "/1/messages.json"
+	}
 	if err := c.LogLevel.UnmarshalText([]byte(env("LOG_LEVEL", "info"))); err != nil {
 		errs = append(errs, fmt.Errorf("LOG_LEVEL: %w", err))
 	}
@@ -99,15 +115,10 @@ func main() {
 	defer stop()
 
 	sender := &Sender{
-		Queue: q,
-		Client: &http.Client{
-			Timeout: cfg.SendTimeout,
-			// Pushover's API never redirects; a redirect means a captive
-			// portal or proxy, so report it as-is (and retry) instead of
-			// following it.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		Queue:        q,
+		Client:       newClient(cfg.SendTimeout),
 		APIURL:       cfg.APIURL,
+		Relay:        cfg.UpstreamURL != "",
 		MinBackoff:   cfg.MinBackoff,
 		MaxBackoff:   cfg.MaxBackoff,
 		MaxAge:       cfg.MaxAge,
@@ -118,8 +129,9 @@ func main() {
 	go func() { sender.Run(ctx); close(senderDone) }()
 
 	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           (&Server{Queue: q, DefaultTok: cfg.Token, DefaultUser: cfg.User, Log: log, Now: time.Now}).Routes(),
+		Addr: cfg.ListenAddr,
+		Handler: (&Server{Queue: q, DefaultTok: cfg.Token, DefaultUser: cfg.User, Relay: cfg.UpstreamURL != "",
+			Log: log, Now: time.Now}).Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -129,8 +141,8 @@ func main() {
 		srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Info("started", "listen", cfg.ListenAddr, "data_dir", cfg.DataDir,
-		"pending", q.Count(pendingDir), "failed", q.Count(failedDir))
+	log.Info("started", "listen", cfg.ListenAddr, "data_dir", cfg.DataDir, "send_to", cfg.APIURL,
+		"relay", cfg.UpstreamURL != "", "pending", q.Count(pendingDir), "failed", q.Count(failedDir))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("http server", "err", err)
 		stop()

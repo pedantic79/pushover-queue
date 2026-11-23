@@ -7,10 +7,11 @@ services:
       # Defaults used when a request omits token/user (optional).
       PUSHOVER_TOKEN: ${PUSHOVER_TOKEN:-}
       PUSHOVER_USER: ${PUSHOVER_USER:-}
-      # SEND_INTERVAL: 1s  # minimum gap between requests (burst pacing)
+      # SEND_INTERVAL: 0s  # optional minimum gap between requests (burst pacing)
       # RETRY_MIN: 5s
       # RETRY_MAX: 60s
       # MAX_AGE: 0s        # e.g. 24h to drop messages that could not be sent within a day
+      # UPSTREAM_URL: http://parent:8080  # relay mode: forward to another pushover-queue instead of Pushover
     volumes:
       - pushover-queue-data:/data
     # No published port needed when Uptime Kuma is on the same Docker network.

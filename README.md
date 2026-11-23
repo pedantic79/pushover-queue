@@ -35,13 +35,70 @@ are lost.
 
 This follows Pushover's [API guidance](https://pushover.net/api#friendly):
 
-- **Bursts are paced.** At most one request starts every `SEND_INTERVAL` (default 1s). If 15 monitors go down at once, or an outage leaves a backlog, the messages go out about one per second, in order, instead of all at once. Messages are only ever sent from the head of the queue, so pacing never reorders anything.
-- **One connection.** Requests are sent one after another over a single keep-alive connection. Pushover's limit is 2 concurrent connections.
+- **One connection, reused.** Pushover's limit is ["no more than 2 concurrent HTTP requests (TCP connections)"](https://pushover.net/api#friendly), and it asks for multiple requests to be sent "in sequence over the same TCP connection using HTTP keep-alive". The sender has only one request in flight at a time, the HTTP client is capped at one connection, and that connection is kept open between requests. If 15 monitors go down at once, or an outage leaves a backlog, the messages go out back-to-back, in order, over that connection.
+- **Optional pacing.** `SEND_INTERVAL` (default `0`, off) sets a minimum time between the start of two requests, if you want bursts spread out. Messages are only ever sent from the head of the queue, so pacing never reorders anything.
 - **At least 5s before a retry** after a 5xx or network error. `RETRY_MIN` can't be set lower when talking to the real API.
 - **Repeated 4xx responses slow down.** Pushover temporarily blocks IPs that send many requests it rejects within a few minutes. Consecutive rejections, e.g. a backlog sent with a revoked token, are spaced out using the same 5s→60s backoff instead of being sent back-to-back.
 - **Monthly quota (429).** Pushover counts this with the 4xx errors that shouldn't be retried, so the sender stops completely until the reset time in `X-Limit-App-Reset`, or 24h if that header is missing. The queue is held, not discarded. If you raise your quota sooner, restart the container and it retries immediately.
 
-Pushover doesn't publish a per-second limit, so `SEND_INTERVAL=1s` is a conservative default. A backlog of 100 alerts drains in under 2 minutes. Lower it (e.g. `250ms`) to drain faster, or raise it to be gentler.
+Pushover doesn't publish a per-second limit; its concern is the number of connections. With no pacing, a backlog drains as fast as Pushover answers, one request at a time.
+
+## Relay mode
+
+Pushover allows [at most 2 concurrent HTTP requests](https://pushover.net/api#friendly)
+from a client. With several pushover-queue instances, each sending directly,
+a flood of alerts can exceed that. In relay mode, an instance forwards its
+queue to another pushover-queue instead of to Pushover. Instances can form a
+tree, and only the root talks to `api.pushover.net`, over its single
+connection:
+
+```
+ site A: Uptime Kuma ─▶ pushover-queue (UPSTREAM_URL=http://hub:8080) ─┐
+ site B: Uptime Kuma ─▶ pushover-queue (UPSTREAM_URL=http://hub:8080) ─┤
+                                                                        ▼
+                              hub: pushover-queue (UPSTREAM_URL=http://root:8080)
+                                                                        │
+                                          root: pushover-queue ─HTTPS─▶ api.pushover.net
+```
+
+Every node is the same store-and-forward queue, so a network partition
+anywhere in the tree only buffers messages below it. When the link comes
+back, each node drains its backlog to its parent, oldest first.
+
+- **Turn it on** with `UPSTREAM_URL=http://parent:8080`. Messages go to the
+  parent's `POST /1/messages.json` as the same request this node would have
+  sent to Pushover. The parent's reply is classified with the same rules as
+  Pushover's: `200` with `"status":1` means stored, `4xx` with `"status":0`
+  moves the message to this node's `failed/`, and anything else is retried.
+- **One connection per link.** Each node holds one keep-alive connection to
+  its parent, so however many messages a flood produces, only the root holds a
+  connection to Pushover. The `RETRY_MIN` ≥ 5s rule only applies when sending
+  to Pushover itself.
+- **Credentials only at the root.** On a relay, `token` and `user` are
+  optional. If a relay has `PUSHOVER_TOKEN`/`PUSHOVER_USER` set it still fills
+  them in. Otherwise each hop leaves them out and the root's defaults apply.
+  A message that has neither is rejected by the root and ends up in the
+  relay's `failed/` with the reason. (Without relay mode, it is rejected with
+  `400` when it arrives.)
+- **Message identity is kept across hops.** The relay sends
+  `X-Pushover-Queue-Id`, `-Hops`, `-Received-At` and `-Source` headers. The
+  parent keeps the original ID (logs can be matched across nodes), the
+  original receive time (`MAX_AGE` and the logged delay are end to end), and
+  the source endpoint.
+- **Duplicates from retries are dropped.** If a parent stores a message but
+  the reply is lost (e.g. the link drops mid-response), the relay sends it
+  again. The parent remembers relayed IDs for 24h and acknowledges the repeat
+  without queueing it twice. This memory is not persisted, so a parent restart
+  inside that window can still let a duplicate through. Delivery is still
+  at-least-once overall.
+- **Loops are caught.** A message that has passed through more than 16 relays
+  is rejected with `400`, so a misconfigured cycle (A → B → A) ends up in a
+  `failed/` directory instead of circulating forever.
+- **Ordering.** Each node delivers in the order it received messages, so
+  messages from one site stay in order all the way up. Messages from
+  different sites are interleaved by the order they reach the root, so a
+  site's backlog arrives after newer alerts from sites that stayed connected.
+  Pushover still shows each one at its original `timestamp`.
 
 ## Endpoints
 
@@ -92,11 +149,12 @@ image's `HEALTHCHECK` (`/pushover-queue healthcheck`).
 | `LISTEN_ADDR` | `:8080` | |
 | `DATA_DIR` | `/data` | Mount a volume here. |
 | `PUSHOVER_TOKEN`, `PUSHOVER_USER` | – | Defaults when a request doesn't include them. |
-| `SEND_INTERVAL` | `1s` | Minimum time between the start of two requests (burst pacing). `0` disables it. |
+| `SEND_INTERVAL` | `0s` (off) | Minimum time between the start of two requests (optional burst pacing). |
 | `RETRY_MIN` / `RETRY_MAX` | `5s` / `60s` | Backoff range. `RETRY_MIN` must be ≥ 5s for the real API. |
 | `SEND_TIMEOUT` | `20s` | Per delivery attempt. |
 | `MAX_AGE` | `0s` (off) | Move messages older than this to `failed/` instead of sending them. |
 | `PUSHOVER_API_URL` | `https://api.pushover.net/1/messages.json` | |
+| `UPSTREAM_URL` | – | Relay mode: forward to this pushover-queue (e.g. `http://parent:8080`) instead of Pushover. See [Relay mode](#relay-mode). Can't be combined with `PUSHOVER_API_URL`. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 | `HTTP_PROXY`/`HTTPS_PROXY` | – | Honoured for outbound requests. |
 

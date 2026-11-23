@@ -36,17 +36,39 @@ const quotaFallbackWait = 24 * time.Hour
 // Sender delivers queued messages strictly in order. The head of the queue is
 // retried until it is delivered or rejected; nothing behind it is sent first.
 type Sender struct {
-	Queue      *Queue
-	Client     *http.Client
-	APIURL     string
+	Queue  *Queue
+	Client *http.Client
+	APIURL string
+	// Relay is set when APIURL is another pushover-queue rather than the
+	// Pushover API; messages are then sent with the relay headers.
+	Relay      bool
 	MinBackoff time.Duration
 	MaxBackoff time.Duration
 	MaxAge     time.Duration // 0 = keep retrying forever
-	// SendInterval is the minimum time between the start of two requests.
+	// SendInterval is the minimum time between the start of two requests
+	// (0 = send back-to-back over the kept-alive connection).
 	SendInterval time.Duration
 	Log          *slog.Logger
 
 	lastSend time.Time
+}
+
+// newClient returns the HTTP client the sender uses. Pushover allows at most
+// 2 concurrent connections and asks for requests to be sent in sequence over
+// one keep-alive connection. The sender only ever has one request in flight;
+// the transport additionally caps it at one connection, kept open between
+// requests so a burst doesn't open a new connection per message.
+func newClient(timeout time.Duration) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone() // keeps HTTP(S)_PROXY support
+	t.MaxConnsPerHost = 1
+	t.MaxIdleConnsPerHost = 1
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: t,
+		// Pushover's API never redirects; a redirect means a captive portal
+		// or proxy, so report it as-is (and retry) instead of following it.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 func (s *Sender) Run(ctx context.Context) {
@@ -96,7 +118,11 @@ func (s *Sender) Run(ctx context.Context) {
 				sleep(ctx, s.MaxBackoff)
 				continue
 			}
-			s.Log.Info("delivered", "id", item.ID, "source", item.Source, "attempts", attempts,
+			verb := "delivered"
+			if s.Relay {
+				verb = "forwarded upstream"
+			}
+			s.Log.Info(verb, "id", item.ID, "source", item.Source, "hops", item.Hops, "attempts", attempts,
 				"delay", time.Since(item.ReceivedAt).Round(time.Second).String())
 			backoff = s.MinBackoff
 		case rejected:
@@ -134,14 +160,22 @@ func (s *Sender) deliver(ctx context.Context, item *Item) result {
 	}
 	req.Header.Set("Content-Type", item.ContentType)
 	req.Header.Set("User-Agent", "pushover-queue")
+	if s.Relay {
+		setRelayHeaders(req.Header, item.Message)
+	}
 	resp, err := s.Client.Do(req)
 	if err != nil {
 		return result{outcome: retryLater, reason: err.Error()}
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	// Read to the end so the connection goes back to the pool for reuse.
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	// Rules from https://pushover.net/api#friendly
+	// Rules from https://pushover.net/api#friendly. An upstream
+	// pushover-queue replies in the same format: 200 with "status":1 once
+	// the message is stored, 4xx with "status":0 for a request it will never
+	// accept, 5xx if it could not store it.
 	status, fromPushover := pushoverStatus(body)
 	is4xx := resp.StatusCode >= 400 && resp.StatusCode < 500
 	switch {
