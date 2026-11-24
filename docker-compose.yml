@@ -1,10 +1,11 @@
 services:
   pushover-queue:
-    build: .
-    image: pushover-queue
+    image: ghcr.io/pedantic79/pushover-queue:latest  # or pin a release, e.g. :1.2
+    # build: .  # uncomment to build from this checkout instead of pulling
     restart: unless-stopped
     environment:
       # token and user come from each request; there are no defaults.
+      LOG_LEVEL: info      # debug, info, warn, error
       # SEND_INTERVAL: 0s  # optional minimum gap between requests (burst pacing)
       # RETRY_MIN: 5s
       # RETRY_MAX: 60s
@@ -12,14 +13,13 @@ services:
       # UPSTREAM_URL: http://parent:8080  # relay mode: forward to another pushover-queue instead of Pushover
     volumes:
       - pushover-queue-data:/data
-    # No published port needed when Uptime Kuma is on the same Docker network.
-    # ports:
-    #   - "8080:8080"
-
-  # uptime-kuma:
-  #   image: louislam/uptime-kuma:2
-  #   ...
-  #   Notification: Webhook -> http://pushover-queue:8080/1/messages.json (Custom Body, see README)
+    ports:
+      # Loopback only: reachable from the host and from containers using
+      # network_mode: host (e.g. Uptime Kuma), not from the LAN. The service has
+      # no authentication, so only widen this (e.g. "8081:8080" for relay
+      # children on other machines) on a trusted network.
+      # Uptime Kuma webhook URL: http://127.0.0.1:8081/1/messages.json
+      - "127.0.0.1:8081:8080"  # host port 8081 -> container port 8080
 
 volumes:
   pushover-queue-data:

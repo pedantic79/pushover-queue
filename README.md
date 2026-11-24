@@ -130,7 +130,9 @@ Uptime Kuma's Pushover provider has `https://api.pushover.net` hard-coded, so
 it can't be pointed at a proxy. Use its **Webhook** notification type with a
 custom body that builds the Pushover request itself:
 
-- **Post URL**: `http://pushover-queue:8080/1/messages.json`
+- **Post URL**: `http://127.0.0.1:8081/1/messages.json` with the compose file's
+  loopback port and Uptime Kuma on `network_mode: host`, or
+  `http://pushover-queue:8080/1/messages.json` on a shared Docker network
 - **Request Body**: Custom Body
 - **Additional Headers**: `{"Content-Type": "application/json"}`
 - **Custom Body**:
@@ -190,6 +192,13 @@ publish `ghcr.io/pedantic79/pushover-queue:latest` and `:sha-<commit>`. Tags
 like `v1.2.3` also publish `:1.2.3` and `:1.2`. Pull requests build the image
 but don't push it.
 
+The compose file publishes host port 8081 on `127.0.0.1` only. A client on the same
+host, including a container using `network_mode: host` (a common way to run
+Uptime Kuma), reaches it at `http://127.0.0.1:8081/1/messages.json`; the LAN
+can't. If Uptime Kuma runs on a regular Docker network instead, attach both
+services to a shared external network and use
+`http://pushover-queue:8080/1/messages.json`.
+
 The container runs as uid 65532. A named volume (as in `docker-compose.yml`)
 gets the right ownership automatically. If you use a bind mount instead, run
 `chown 65532:65532 ./data` first.
@@ -197,7 +206,7 @@ gets the right ownership automatically. If you use a bind mount instead, run
 The service has no authentication. It holds no credentials of its own, so a
 caller can only send with a token and user key it already has. A caller can
 still fill the disk or delay other messages, though. Keep it on a private
-Docker network, or leave the port unpublished, as the compose file does.
+Docker network, or publish the port on loopback only, as the compose file does.
 Queued messages, including their `token` and `user`, are stored in plain
 text under `/data`.
 
