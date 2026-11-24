@@ -29,6 +29,9 @@ const (
 	hdrReceivedAt = "X-Pushover-Queue-Received-At"
 	// The endpoint the message originally arrived on (e.g. "pushover").
 	hdrSource = "X-Pushover-Queue-Source"
+	// The User-Agent of the client that first sent the message. The relay's
+	// own User-Agent names both, so the next hop reads the client's from here.
+	hdrClientUserAgent = "X-Pushover-Queue-Client-User-Agent"
 )
 
 // maxHops bounds the depth of a relay tree. A message that has passed through
@@ -44,6 +47,7 @@ type relayInfo struct {
 	hops       int
 	receivedAt time.Time
 	source     string
+	clientUA   string
 }
 
 // parseRelayHeaders reads the relay headers of a request. ok is false if the
@@ -72,6 +76,7 @@ func parseRelayHeaders(h http.Header, now time.Time) (info relayInfo, ok bool, e
 	if s := h.Get(hdrSource); s != "" && len(s) <= 64 {
 		info.source = s
 	}
+	info.clientUA = cleanUserAgent(h.Get(hdrClientUserAgent))
 	return info, true, nil
 }
 
@@ -80,4 +85,7 @@ func setRelayHeaders(h http.Header, m Message) {
 	h.Set(hdrHops, strconv.Itoa(m.Hops+1))
 	h.Set(hdrReceivedAt, m.ReceivedAt.UTC().Format(time.RFC3339Nano))
 	h.Set(hdrSource, m.Source)
+	if m.ClientUserAgent != "" {
+		h.Set(hdrClientUserAgent, m.ClientUserAgent)
+	}
 }

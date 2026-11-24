@@ -92,6 +92,7 @@ type fakePushover struct {
 	reject   map[string]bool
 	received []string
 	creds    []string // "token/user" of each delivered message
+	agents   []string // User-Agent of each delivered message
 }
 
 func (f *fakePushover) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +115,7 @@ func (f *fakePushover) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tok, _ := m["token"].(string)
 	usr, _ := m["user"].(string)
 	f.creds = append(f.creds, tok+"/"+usr)
+	f.agents = append(f.agents, r.UserAgent())
 	w.Write([]byte(`{"status":1,"request":"x"}`))
 }
 
@@ -432,5 +434,43 @@ func TestBurstReusesOneConnection(t *testing.T) {
 	defer mu.Unlock()
 	if conns != 1 || maxInFlight != 1 {
 		t.Fatalf("%d messages used %d connections, %d concurrent requests; want 1 and 1", n, conns, maxInFlight)
+	}
+}
+
+func TestUserAgent(t *testing.T) {
+	for _, tc := range []struct{ client, want string }{
+		{"", "pushover-queue"},
+		{"Uptime-Kuma/2.5.12", "pushover-queue Uptime-Kuma/2.5.12"},
+		{"  curl/8.7.1\t", "pushover-queue curl/8.7.1"},
+		{"a\x00b\x7fc\u00e9d", "pushover-queue abcd"},
+		{strings.Repeat("x", 1000), "pushover-queue " + strings.Repeat("x", maxUserAgent)},
+	} {
+		if got := userAgent(cleanUserAgent(tc.client)); got != tc.want {
+			t.Errorf("client %q: got %q, want %q", tc.client, got, tc.want)
+		}
+	}
+
+	// Sent directly to Pushover: the client's User-Agent follows ours.
+	fake := &fakePushover{}
+	api := httptest.NewServer(fake)
+	defer api.Close()
+	q, _ := OpenQueue(t.TempDir())
+	h := (&Server{Queue: q, Log: discard, Now: time.Now}).Routes()
+	for _, ua := range []string{"Uptime-Kuma/2.5.12", ""} {
+		req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader(`{"token":"t","user":"u","message":"hi"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", ua)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	}
+	startSender(t, q, api.URL)
+	waitFor(t, func() bool { return len(fake.got()) == 2 })
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if got := strings.Join(fake.agents, ","); got != "pushover-queue Uptime-Kuma/2.5.12,pushover-queue" {
+		t.Fatalf("User-Agents at Pushover = %s", got)
 	}
 }

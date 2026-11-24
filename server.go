@@ -51,7 +51,7 @@ func (s *Server) Routes() http.Handler {
 func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 	id := newID()
 	now := s.Now()
-	m := Message{ID: id, ReceivedAt: now, Source: "pushover"}
+	m := Message{ID: id, ReceivedAt: now, Source: "pushover", ClientUserAgent: cleanUserAgent(r.UserAgent())}
 	relay, fromRelay, err := parseRelayHeaders(r.Header, now)
 	if err != nil {
 		pushoverError(w, http.StatusBadRequest, id, err.Error())
@@ -59,6 +59,7 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 	}
 	if fromRelay {
 		m.Hops, m.ReceivedAt, m.Source = relay.hops, relay.receivedAt, relay.source
+		m.ClientUserAgent = relay.clientUA
 		if relay.id != "" {
 			m.ID = relay.id
 		}
@@ -193,7 +194,7 @@ func (s *Server) enqueue(w http.ResponseWriter, m Message) {
 		pushoverError(w, http.StatusInternalServerError, m.ID, "could not persist message")
 		return
 	}
-	s.Log.Info("queued", "id", m.ID, "source", m.Source, "hops", m.Hops)
+	s.Log.Info("queued", "id", m.ID, "source", m.Source, "hops", m.Hops, "user_agent", m.ClientUserAgent)
 	writeJSON(w, http.StatusOK, map[string]any{"status": 1, "request": m.ID})
 }
 
@@ -207,9 +208,9 @@ func (s *Server) enqueueOnce(w http.ResponseWriter, m Message) {
 		return
 	}
 	if dup {
-		s.Log.Info("duplicate from relay, already queued", "id", m.ID, "source", m.Source, "hops", m.Hops)
+		s.Log.Info("duplicate from relay, already queued", "id", m.ID, "source", m.Source, "hops", m.Hops, "user_agent", m.ClientUserAgent)
 	} else {
-		s.Log.Info("queued", "id", m.ID, "source", m.Source, "hops", m.Hops)
+		s.Log.Info("queued", "id", m.ID, "source", m.Source, "hops", m.Hops, "user_agent", m.ClientUserAgent)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": 1, "request": m.ID})
 }

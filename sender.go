@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -159,7 +160,7 @@ func (s *Sender) deliver(ctx context.Context, item *Item) result {
 		return result{outcome: rejected, reason: err.Error()}
 	}
 	req.Header.Set("Content-Type", item.ContentType)
-	req.Header.Set("User-Agent", "pushover-queue")
+	req.Header.Set("User-Agent", userAgent(item.ClientUserAgent))
 	if s.Relay {
 		setRelayHeaders(req.Header, item.Message)
 	}
@@ -232,4 +233,29 @@ func sleep(ctx context.Context, d time.Duration) {
 	case <-ctx.Done():
 	case <-t.C:
 	}
+}
+
+// maxUserAgent bounds the client User-Agent kept with a message.
+const maxUserAgent = 256
+
+// userAgent is the User-Agent sent upstream: this service, followed by the
+// client that originally sent the message, e.g.
+// "pushover-queue Uptime-Kuma/2.5.12".
+func userAgent(client string) string {
+	if client = cleanUserAgent(client); client != "" {
+		return "pushover-queue " + client
+	}
+	return "pushover-queue"
+}
+
+// cleanUserAgent keeps only printable ASCII from a client's User-Agent and
+// caps its length, so it is always a valid header value to send on.
+func cleanUserAgent(ua string) string {
+	b := make([]byte, 0, min(len(ua), maxUserAgent))
+	for i := 0; i < len(ua) && len(b) < maxUserAgent; i++ {
+		if c := ua[i]; c >= 0x20 && c <= 0x7e {
+			b = append(b, c)
+		}
+	}
+	return strings.TrimSpace(string(b))
 }

@@ -24,6 +24,7 @@ are lost.
 | Durability | Each message is one JSON file. It is written to `tmp/`, fsynced, renamed into `pending/`, and the directory is fsynced. Only then does the client get `200`. A crash before that point means the client got an error (or nothing) and can retry. |
 | Ordering | File names are a zero-padded, increasing sequence number, assigned under a lock. One sender always delivers the oldest file first. It does not move on until that message is delivered or permanently rejected (head-of-line blocking is deliberate). On restart, numbering continues from the highest existing file. |
 | Credentials | `token` and `user` always come from the client. They are stored in the queued message exactly as sent, and forwarded unchanged through every relay to Pushover. The service has no default token or user, so a request without both is rejected with `400`. Messages to different apps and recipients can share one queue. |
+| User-Agent | Outbound requests send `pushover-queue` followed by the User-Agent of the client that sent the message, e.g. `pushover-queue Uptime-Kuma/2.5.12`. The client's part is stored with the message, kept across relays, and limited to 256 printable ASCII characters. |
 | Original time | A `timestamp` (the time the message was received) is added if the client didn't set one. Pushover then shows when the event actually happened, not when the network came back. |
 | Retry policy | Network errors, timeouts, and 5xx are retried with exponential backoff from `RETRY_MIN` (5s, the minimum Pushover allows) up to `RETRY_MAX` (60s). Delivery resumes within about a minute of the network returning. |
 | Rate limiting | See [Rate limiting](#rate-limiting). |
@@ -81,10 +82,11 @@ back, each node drains its backlog to its parent, oldest first.
   Pushover with exactly what the client sent. No node needs any credentials
   of its own.
 - **Message identity is kept across hops.** The relay sends
-  `X-Pushover-Queue-Id`, `-Hops`, `-Received-At` and `-Source` headers. The
-  parent keeps the original ID (logs can be matched across nodes), the
-  original receive time (`MAX_AGE` and the logged delay are end to end), and
-  the source endpoint.
+  `X-Pushover-Queue-Id`, `-Hops`, `-Received-At`, `-Source` and
+  `-Client-User-Agent` headers. The parent keeps the original ID (logs can be
+  matched across nodes), the original receive time (`MAX_AGE` and the logged
+  delay are end to end), the source endpoint, and the original client's
+  User-Agent.
 - **Duplicates from retries are dropped.** If a parent stores a message but
   the reply is lost (e.g. the link drops mid-response), the relay sends it
   again. The parent remembers relayed IDs for 24h and acknowledges the repeat

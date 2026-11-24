@@ -61,6 +61,7 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	post := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Uptime-Kuma/2.5.12")
 		rec := httptest.NewRecorder()
 		leaf.ServeHTTP(rec, req)
 		return rec
@@ -86,7 +87,7 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	waitFor(t, func() bool { return midQ.Count(pendingDir) == 3 })
 	midItem, _ := midQ.Peek()
 	if midItem.ID != leafItem.ID || !midItem.ReceivedAt.Equal(leafItem.ReceivedAt) ||
-		midItem.Source != "pushover" || midItem.Hops != 1 {
+		midItem.Source != "pushover" || midItem.Hops != 1 || midItem.ClientUserAgent != "Uptime-Kuma/2.5.12" {
 		t.Fatalf("identity not kept across hop: leaf=%+v mid=%+v", leafItem.Message, midItem.Message)
 	}
 
@@ -100,6 +101,14 @@ func TestRelayTreeDeliversThroughPartition(t *testing.T) {
 	fake.mu.Unlock()
 	if creds != "tok-a/usr-a,tok-b/usr-b,tok-c/usr-c" {
 		t.Fatalf("credentials at Pushover = %s", creds)
+	}
+	fake.mu.Lock()
+	agents := fake.agents
+	fake.mu.Unlock()
+	for _, ua := range agents {
+		if ua != "pushover-queue Uptime-Kuma/2.5.12" {
+			t.Fatalf("User-Agent at Pushover = %q", ua)
+		}
 	}
 	if leafQ.Count(failedDir)+midQ.Count(failedDir)+rootQ.Count(failedDir) != 0 {
 		t.Fatal("unexpected failures")

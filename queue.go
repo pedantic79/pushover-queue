@@ -28,6 +28,10 @@ type Message struct {
 	// Hops is how many pushover-queue relays this message has already passed
 	// through before reaching this one (0 = received from a client).
 	Hops int `json:"hops,omitempty"`
+	// ClientUserAgent is the User-Agent of the client that first sent the
+	// message (e.g. "Uptime-Kuma/2.5.12"), kept across relays and appended
+	// to this service's own User-Agent when the message is sent on.
+	ClientUserAgent string `json:"client_user_agent,omitempty"`
 }
 
 // Item is a Message read back from the queue, tied to its file.
