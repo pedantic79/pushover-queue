@@ -179,3 +179,80 @@ func TestRelayConfig(t *testing.T) {
 		t.Fatal("UPSTREAM_URL without scheme accepted")
 	}
 }
+
+// A -> B -> A: the message must end up in a failed/ directory, not be
+// acknowledged as a duplicate and dropped by both nodes.
+func TestRelayCycleIsRecordedAsFailure(t *testing.T) {
+	aQ, _ := OpenQueue(t.TempDir())
+	bQ, _ := OpenQueue(t.TempDir())
+	a := httptest.NewServer((&Server{Queue: aQ, Log: discard, Now: time.Now}).Routes())
+	defer a.Close()
+	b := httptest.NewServer((&Server{Queue: bQ, Log: discard, Now: time.Now}).Routes())
+	defer b.Close()
+	startRelaySender(t, aQ, b.URL)
+	startRelaySender(t, bQ, a.URL)
+
+	resp, err := http.Post(a.URL+"/1/messages.json", "application/json",
+		strings.NewReader(`{"token":"t","user":"u","message":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	waitFor(t, func() bool { return aQ.Count(failedDir)+bQ.Count(failedDir) == 1 })
+	waitFor(t, func() bool { return aQ.Count(pendingDir)+bQ.Count(pendingDir) == 0 })
+}
+
+func TestURLConfig(t *testing.T) {
+	t.Setenv("RETRY_MIN", "1s")
+
+	t.Setenv("UPSTREAM_URL", "http://hub:8080/pq")
+	c, err := loadConfig()
+	if err != nil || c.APIURL != "http://hub:8080/pq/1/messages.json" {
+		t.Fatalf("APIURL=%s err=%v", c.APIURL, err)
+	}
+
+	for _, bad := range []string{"http://parent:8080?x=1", "http://parent:8080#frag"} {
+		t.Setenv("UPSTREAM_URL", bad)
+		if _, err := loadConfig(); err == nil {
+			t.Errorf("UPSTREAM_URL=%s accepted", bad)
+		}
+	}
+
+	t.Setenv("UPSTREAM_URL", "")
+	for _, bad := range []string{"api.pushover.net/1/messages.json", "http://%zz", "ftp://example.com/x"} {
+		t.Setenv("PUSHOVER_API_URL", bad)
+		if _, err := loadConfig(); err == nil {
+			t.Errorf("PUSHOVER_API_URL=%s accepted", bad)
+		}
+	}
+}
+
+func TestConfigErrorsDoNotLeakCredentials(t *testing.T) {
+	t.Setenv("RETRY_MIN", "1s")
+	for _, env := range []struct{ upstream, api string }{
+		{"http://user:secret@parent:8080?key=secret", ""},
+		{"", "ftp://user:secret@example.com/x?key=secret"},
+	} {
+		t.Setenv("UPSTREAM_URL", env.upstream)
+		t.Setenv("PUSHOVER_API_URL", env.api)
+
+		_, err := loadConfig()
+
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("err = %v", err)
+		}
+	}
+}
+
+func TestSendTimeoutMustBePositive(t *testing.T) {
+	for _, v := range []string{"0s", "-1s"} {
+		t.Setenv("SEND_TIMEOUT", v)
+
+		_, err := loadConfig()
+
+		if err == nil {
+			t.Errorf("SEND_TIMEOUT=%s accepted", v)
+		}
+	}
+}

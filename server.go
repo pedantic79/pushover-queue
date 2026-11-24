@@ -17,8 +17,18 @@ import (
 	"time"
 )
 
-// Pushover attachments are limited to 5 MB; leave room for the other fields.
-const maxBodyBytes = 6 << 20
+// maxBodyBytes bounds the body stored after it is normalized (e.g. a
+// timestamp added), and the request body read, so whatever one hop accepts,
+// the next hop accepts too. Pushover attachments are limited to 5 MB, which is
+// about 6.7 MB as attachment_base64; this leaves room for that and the other
+// fields.
+const maxBodyBytes = 8 << 20
+
+// maxFormBytes replaces maxBodyBytes for form-urlencoded bodies. Base64 is
+// mostly letters, but "+", "/" and "=" are percent-encoded (tripled) even by
+// a compact encoder, and some clients encode every byte; in the worst case a
+// 5 MB attachment takes about 21 MB.
+const maxFormBytes = 3 * maxBodyBytes
 
 // Server never supplies or changes token and user: the client that sends a
 // message decides which app and recipient it goes to, and those values travel
@@ -36,10 +46,14 @@ func (s *Server) Routes() http.Handler {
 		w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]int{
-			"pending": s.Queue.Count(pendingDir),
-			"failed":  s.Queue.Count(failedDir),
-		})
+		pending, perr := s.Queue.Len(pendingDir)
+		failed, ferr := s.Queue.Len(failedDir)
+		if err := errors.Join(perr, ferr); err != nil {
+			s.Log.Error("reading queue for /status", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cannot read queue: " + err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"pending": pending, "failed": failed})
 	})
 	return mux
 }
@@ -64,13 +78,24 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 			m.ID = relay.id
 		}
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
+	ct := r.Header.Get("Content-Type")
+	mediaType, params, _ := mime.ParseMediaType(ct)
+	limit := int64(maxBodyBytes)
+	if mediaType == "application/x-www-form-urlencoded" {
+		limit = maxFormBytes
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
 		pushoverError(w, http.StatusRequestEntityTooLarge, m.ID, "request body too large")
 		return
 	}
-	ct := r.Header.Get("Content-Type")
-	mediaType, params, _ := mime.ParseMediaType(ct)
+	if err != nil {
+		// An interrupted upload, not a bad request: a 5xx tells a sending
+		// relay to retry rather than set the message aside in failed/.
+		pushoverError(w, http.StatusInternalServerError, m.ID, "reading request body: "+err.Error())
+		return
+	}
 
 	switch mediaType {
 	case "application/json":
@@ -90,20 +115,24 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 		body, _ = json.Marshal(fields)
 		ct = "application/json"
 	case "application/x-www-form-urlencoded":
-		fields, err := url.ParseQuery(string(body))
-		if err != nil {
-			pushoverError(w, http.StatusBadRequest, id, "invalid form body: "+err.Error())
-			return
-		}
-		if msg := checkRequired(fields.Get); msg != "" {
-			// Rejected like Pushover does, which parses by Content-Type
-			// only. Name the likely cause: a JSON body sent without
-			// Content-Type: application/json, as Uptime Kuma's webhook
-			// Custom Body is unless Additional Headers sets it.
+		// Rejected like Pushover does, which parses by Content-Type only.
+		// Name the likely cause: a JSON body sent without Content-Type:
+		// application/json, as Uptime Kuma's webhook Custom Body is unless
+		// Additional Headers sets it. Such a body may not even parse as a
+		// form (e.g. "Disk 95% full" is a bad escape).
+		jsonHint := func(msg string) string {
 			if isJSONObject(body) {
 				msg += "; the body is JSON, so send it with Content-Type: application/json"
 			}
-			pushoverError(w, http.StatusBadRequest, id, msg)
+			return msg
+		}
+		fields, err := url.ParseQuery(string(body))
+		if err != nil {
+			pushoverError(w, http.StatusBadRequest, id, jsonHint("invalid form body: "+err.Error()))
+			return
+		}
+		if msg := checkRequired(fields.Get); msg != "" {
+			pushoverError(w, http.StatusBadRequest, id, jsonHint(msg))
 			return
 		}
 		if fields.Get("timestamp") == "" {
@@ -126,6 +155,11 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		pushoverError(w, http.StatusUnsupportedMediaType, id, "unsupported Content-Type "+ct)
+		return
+	}
+
+	if int64(len(body)) > limit {
+		pushoverError(w, http.StatusRequestEntityTooLarge, m.ID, "request body too large")
 		return
 	}
 
@@ -166,18 +200,66 @@ func multipartFields(body []byte, boundary string) (url.Values, error) {
 
 // appendMultipartField inserts a text field just before the closing
 // delimiter of a multipart body that multipartFields has already parsed, so
-// every existing part keeps its exact bytes.
+// every existing part keeps its exact bytes. The result is parsed again, and
+// if the field isn't there the body is returned unchanged: better no added
+// field than a body the next hop rejects.
 func appendMultipartField(body []byte, boundary, name, value string) []byte {
-	closing := []byte("--" + boundary + "--")
-	i := bytes.LastIndex(body, closing)
+	i, nl := closingDelimiter(body, boundary)
 	if i < 0 {
 		return body
 	}
-	part := fmt.Sprintf("--%s\r\nContent-Disposition: form-data; name=%q\r\n\r\n%s\r\n", boundary, name, value)
+	part := fmt.Sprintf("--%s%sContent-Disposition: form-data; name=%q%s%s%s%s", boundary, nl, name, nl, nl, value, nl)
 	out := make([]byte, 0, len(body)+len(part))
 	out = append(out, body[:i]...)
 	out = append(out, part...)
-	return append(out, body[i:]...)
+	out = append(out, body[i:]...)
+
+	if fields, err := multipartFields(out, boundary); err != nil || fields.Get(name) != value {
+		return body
+	}
+	return out
+}
+
+// closingDelimiter finds the line that ends the parts of a multipart body the
+// way Go's multipart reader does, returning its offset (or -1) and the line
+// ending the body uses. Lines before the first delimiter are preamble, which
+// may contain anything. The first delimiter line sets the line ending: CRLF,
+// or bare LF, which Go's reader also accepts. After that, the close is the
+// first line, preceded by that line ending, that reads "--boundary--" plus
+// optional spaces or tabs.
+func closingDelimiter(body []byte, boundary string) (int, string) {
+	dash := []byte("--" + boundary)
+	nl := ""
+	prevEnd := "" // line ending of the previous line
+	for off := 0; off < len(body); {
+		end := len(body)
+		if j := bytes.IndexByte(body[off:], '\n'); j >= 0 {
+			end = off + j + 1
+		}
+		line := body[off:end]
+		ending := ""
+		if bytes.HasSuffix(line, []byte("\r\n")) {
+			ending = "\r\n"
+		} else if bytes.HasSuffix(line, []byte("\n")) {
+			ending = "\n"
+		}
+
+		if bytes.HasPrefix(line, dash) {
+			rest := bytes.TrimLeft(line[len(dash):], " \t")
+			switch {
+			case nl == "" && ending != "" && string(rest) == ending:
+				nl = ending // first delimiter
+			case nl != "" && strings.HasSuffix(prevEnd, nl) && bytes.HasPrefix(rest, []byte("--")):
+				if after := bytes.TrimLeft(rest[2:], " \t"); len(after) == 0 || string(after) == nl {
+					return off, nl
+				}
+			}
+		}
+
+		prevEnd = ending
+		off = end
+	}
+	return -1, ""
 }
 
 // checkRequired returns an error message if a field Pushover requires is
@@ -209,6 +291,11 @@ func (s *Server) enqueue(w http.ResponseWriter, m Message) {
 // a retry of one already stored.
 func (s *Server) enqueueOnce(w http.ResponseWriter, m Message) {
 	dup, err := s.Queue.EnqueueOnce(m)
+	if errors.Is(err, errRelayLoop) {
+		s.Log.Error("relay loop: message came back to this node", "id", m.ID, "hops", m.Hops)
+		pushoverError(w, http.StatusBadRequest, m.ID, "message already passed through this relay; check UPSTREAM_URL for a relay loop")
+		return
+	}
 	if err != nil {
 		s.Log.Error("enqueue failed", "id", m.ID, "err", err)
 		pushoverError(w, http.StatusInternalServerError, m.ID, "could not persist message")

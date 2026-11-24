@@ -41,7 +41,7 @@ This follows Pushover's [API guidance](https://pushover.net/api#friendly):
 - **Optional pacing.** `SEND_INTERVAL` (default `0`, off) sets a minimum time between the start of two requests, if you want bursts spread out. Messages are only ever sent from the head of the queue, so pacing never reorders anything.
 - **At least 5s before a retry** after a 5xx or network error. `RETRY_MIN` can't be set lower when talking to the real API.
 - **Repeated 4xx responses slow down.** Pushover temporarily blocks IPs that send many requests it rejects within a few minutes. Consecutive rejections, e.g. a backlog sent with a revoked token, are spaced out using the same 5s→60s backoff instead of being sent back-to-back.
-- **Monthly quota (429).** Pushover counts this with the 4xx errors that shouldn't be retried, so the sender stops completely until the reset time in `X-Limit-App-Reset`, or 24h if that header is missing. The queue is held, not discarded. If you raise your quota sooner, restart the container and it retries immediately.
+- **Monthly quota (429).** Pushover counts this with the 4xx errors that shouldn't be retried, so the sender stops completely until the reset time in `X-Limit-App-Reset`, or 24h if that header is missing. The queue is held, not discarded. If you raise your quota sooner, restart the container and it retries immediately. A 429 that isn't from Pushover (a proxy, or anything in relay mode, since a parent pushover-queue never sends one), or that has a `Retry-After` header, is ordinary throttling: it's retried after `Retry-After`, or with the usual backoff. Any other retried reply with `Retry-After` (e.g. a 503) also waits that long. `Retry-After` is capped at 24h: a longer one is retried after 24h.
 
 Pushover doesn't publish a per-second limit; its concern is the number of connections. With no pacing, a backlog drains as fast as Pushover answers, one request at a time.
 
@@ -93,9 +93,12 @@ back, each node drains its backlog to its parent, oldest first.
   without queueing it twice. This memory is not persisted, so a parent restart
   inside that window can still let a duplicate through. Delivery is still
   at-least-once overall.
-- **Loops are caught.** A message that has passed through more than 16 relays
-  is rejected with `400`, so a misconfigured cycle (A → B → A) ends up in a
-  `failed/` directory instead of circulating forever.
+- **Loops are caught.** A node rejects a message with `400` if it has already
+  passed through that node (it comes back with a different hop count than it
+  was accepted with), so a misconfigured cycle (A → B → A) ends up in a
+  `failed/` directory instead of being dropped as a duplicate or circulating
+  forever. As a backstop, a message that has passed through more than 16
+  relays is rejected the same way.
 - **Ordering.** Each node delivers in the order it received messages, so
   messages from one site stay in order all the way up. Messages from
   different sites are interleaved by the order they reach the root, so a
@@ -163,7 +166,7 @@ the same way; with `"priority": 2` (emergency), also set `retry` and
 
 ### `GET /status`, `GET /healthz`
 
-`/status` returns `{"pending":N,"failed":N}`. `/healthz` is used by the
+`/status` returns `{"pending":N,"failed":N}`, or a `500` if the queue directories can't be read. `/healthz` is used by the
 image's `HEALTHCHECK` (`/pushover-queue healthcheck`).
 
 ## Configuration
@@ -171,10 +174,10 @@ image's `HEALTHCHECK` (`/pushover-queue healthcheck`).
 | Env var | Default | |
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | |
-| `DATA_DIR` | `/data` | Mount a volume here. |
+| `DATA_DIR` | `/data` | Mount a volume here. Only one instance can use it at a time; a second one refuses to start. |
 | `SEND_INTERVAL` | `0s` (off) | Minimum time between the start of two requests (optional burst pacing). |
 | `RETRY_MIN` / `RETRY_MAX` | `5s` / `60s` | Backoff range. `RETRY_MIN` must be ≥ 5s for the real API. |
-| `SEND_TIMEOUT` | `20s` | Per delivery attempt. |
+| `SEND_TIMEOUT` | `20s` | Per delivery attempt. Must be positive. |
 | `MAX_AGE` | `0s` (off) | Move messages older than this to `failed/` instead of sending them. |
 | `PUSHOVER_API_URL` | `https://api.pushover.net/1/messages.json` | |
 | `UPSTREAM_URL` | – | Relay mode: forward to this pushover-queue (e.g. `http://parent:8080`) instead of Pushover. See [Relay mode](#relay-mode). Can't be combined with `PUSHOVER_API_URL`. |
@@ -219,10 +222,11 @@ text under `/data`.
 
 ```sh
 docker compose exec pushover-queue /pushover-queue healthcheck
-curl http://localhost:8080/status
+curl http://127.0.0.1:8081/status   # the compose file's published port
 # Failed messages: /data/failed/<seq>.json and <seq>.reason.txt.
 # To retry one after fixing the cause, move its .json back into /data/pending/
-# (it keeps its original position by sequence number).
+# (it keeps its original position by sequence number). An idle sender picks it
+# up within RETRY_MAX.
 ```
 
 ## Development

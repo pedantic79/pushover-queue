@@ -2,13 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -16,6 +19,7 @@ const (
 	pendingDir = "pending"
 	failedDir  = "failed"
 	tmpDir     = "tmp"
+	lockFile   = ".lock"
 )
 
 // Message is one Pushover API request, stored exactly as it will be sent.
@@ -47,45 +51,99 @@ type Item struct {
 // were accepted. A message is written to tmp/, fsynced, then renamed into
 // pending/ before the HTTP request is acknowledged, so an acknowledged message
 // survives a crash or restart.
+//
+// The sequence number lives in memory, so only one Queue may own a directory
+// at a time; OpenQueue enforces this with a lock file.
 type Queue struct {
 	dir    string
+	lock   *os.File
 	mu     sync.Mutex
 	seq    uint64
 	notify chan struct{}
 
-	// seen holds the IDs of relayed messages accepted in the last
-	// dedupWindow, so a retry from a downstream relay whose previous attempt
-	// was stored but not acknowledged (e.g. the link dropped mid-response)
-	// is not queued twice. Kept in memory only.
-	seen      map[string]time.Time
+	// seen holds the IDs of messages accepted in the last dedupWindow, with
+	// the hop count they arrived with. A relayed message seen again at the
+	// same hop count is a retry from a downstream relay whose previous
+	// attempt was stored but not acknowledged (e.g. the link dropped
+	// mid-response), and is not queued twice. Seen at a different hop count,
+	// it has come back around a relay loop. Kept in memory only.
+	seen      map[string]seenMsg
 	lastPrune time.Time
 }
 
-// How long relayed message IDs are remembered for de-duplication.
+type seenMsg struct {
+	at   time.Time
+	hops int
+}
+
+// How long message IDs are remembered for de-duplication and loop detection.
 const dedupWindow = 24 * time.Hour
 
+// errRelayLoop is returned by EnqueueOnce for a message that has already
+// passed through this node.
+var errRelayLoop = errors.New("relay loop")
+
 func OpenQueue(dir string) (*Queue, error) {
-	for _, d := range []string{pendingDir, failedDir, tmpDir} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
-			return nil, fmt.Errorf("create %s: %w", d, err)
-		}
+	if err := mkdirAllSync(dir); err != nil {
+		return nil, err
 	}
-	// Leftovers in tmp/ are writes interrupted before they were acknowledged.
-	leftovers, err := os.ReadDir(filepath.Join(dir, tmpDir))
+	lock, err := lockDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range leftovers {
-		_ = os.Remove(filepath.Join(dir, tmpDir, e.Name()))
+	q := &Queue{dir: dir, lock: lock, notify: make(chan struct{}, 1), seen: map[string]seenMsg{}}
+	if err := q.init(); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return q, nil
+}
+
+// lockDir takes an exclusive lock on dir, held until the returned file is
+// closed (or the process exits). Two owners would hand out the same sequence
+// numbers and overwrite each other's acknowledged messages.
+func lockDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%s is in use by another pushover-queue", dir)
+		}
+		return nil, fmt.Errorf("lock %s: %w", dir, err)
+	}
+	return f, nil
+}
+
+func (q *Queue) init() error {
+	for _, d := range []string{pendingDir, failedDir, tmpDir} {
+		if err := os.MkdirAll(filepath.Join(q.dir, d), 0o700); err != nil {
+			return fmt.Errorf("create %s: %w", d, err)
+		}
+	}
+	// Persist the subdirectories' entries before any message is
+	// acknowledged into them.
+	if err := syncDir(q.dir); err != nil {
+		return err
 	}
 
-	q := &Queue{dir: dir, notify: make(chan struct{}, 1), seen: map[string]time.Time{}}
+	// Leftovers in tmp/ are writes interrupted before they were acknowledged.
+	leftovers, err := os.ReadDir(filepath.Join(q.dir, tmpDir))
+	if err != nil {
+		return err
+	}
+	for _, e := range leftovers {
+		_ = os.Remove(filepath.Join(q.dir, tmpDir, e.Name()))
+	}
+
 	// Continue numbering after the highest existing file so new messages sort
 	// after old ones and never collide with dead-lettered names.
 	for _, sub := range []string{pendingDir, failedDir} {
 		names, err := q.list(sub)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, n := range names {
 			if s, err := strconv.ParseUint(strings.TrimSuffix(n, ".json"), 10, 64); err == nil && s > q.seq {
@@ -93,8 +151,11 @@ func OpenQueue(dir string) (*Queue, error) {
 			}
 		}
 	}
-	return q, nil
+	return nil
 }
+
+// Close releases the directory lock.
+func (q *Queue) Close() error { return q.lock.Close() }
 
 func (q *Queue) list(sub string) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(q.dir, sub))
@@ -115,32 +176,48 @@ func (q *Queue) list(sub string) ([]string, error) {
 func (q *Queue) Enqueue(m Message) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.enqueueLocked(m)
+
+	if err := q.enqueueLocked(m); err != nil {
+		return err
+	}
+	q.remember(m, time.Now())
+	return nil
 }
 
-// EnqueueOnce is Enqueue, except that a message whose ID was already accepted
-// through EnqueueOnce within dedupWindow is skipped and reported as a
-// duplicate.
+// EnqueueOnce is Enqueue for a message from a downstream relay, which may
+// have been accepted already within dedupWindow. A retry (same ID, same hop
+// count) is skipped and reported as a duplicate. The same ID at a different
+// hop count means the message has come back around a relay loop, and
+// errRelayLoop is returned.
 func (q *Queue) EnqueueOnce(m Message) (dup bool, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+
 	now := time.Now()
-	if t, ok := q.seen[m.ID]; ok && now.Sub(t) < dedupWindow {
+	if s, ok := q.seen[m.ID]; ok && now.Sub(s.at) < dedupWindow {
+		if s.hops != m.Hops {
+			return false, errRelayLoop
+		}
 		return true, nil
 	}
+
 	if err := q.enqueueLocked(m); err != nil {
 		return false, err
 	}
+	q.remember(m, now)
+	return false, nil
+}
+
+func (q *Queue) remember(m Message, now time.Time) {
 	if now.Sub(q.lastPrune) > time.Hour {
-		for id, t := range q.seen {
-			if now.Sub(t) >= dedupWindow {
+		for id, s := range q.seen {
+			if now.Sub(s.at) >= dedupWindow {
 				delete(q.seen, id)
 			}
 		}
 		q.lastPrune = now
 	}
-	q.seen[m.ID] = now
-	return false, nil
+	q.seen[m.ID] = seenMsg{at: now, hops: m.Hops}
 }
 
 func (q *Queue) enqueueLocked(m Message) error {
@@ -173,18 +250,31 @@ func (q *Queue) enqueueLocked(m Message) error {
 func (q *Queue) Notify() <-chan struct{} { return q.notify }
 
 // Peek returns the oldest pending message, or nil if the queue is empty.
-// Unreadable files are moved to failed/ so they cannot block the queue.
+// Corrupt or unreadable files are moved to failed/ so they cannot block the
+// queue. Other errors (e.g. the disk failing) are returned, to be retried.
 func (q *Queue) Peek() (*Item, error) {
 	for {
 		names, err := q.list(pendingDir)
 		if err != nil || len(names) == 0 {
 			return nil, err
 		}
+
 		name := names[0]
-		data, err := os.ReadFile(filepath.Join(q.dir, pendingDir, name))
+		path := filepath.Join(q.dir, pendingDir, name)
+		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, err
+			if _, lerr := os.Lstat(path); errors.Is(lerr, fs.ErrNotExist) {
+				continue // moved away (e.g. by hand) since it was listed
+			}
+			if !errors.Is(err, fs.ErrPermission) && !errors.Is(err, fs.ErrNotExist) { // ErrNotExist: dangling symlink
+				return nil, err
+			}
+			if ferr := q.Fail(&Item{name: name}, "unreadable queue file: "+err.Error()); ferr != nil {
+				return nil, ferr
+			}
+			continue
 		}
+
 		var m Message
 		if err := json.Unmarshal(data, &m); err != nil {
 			if ferr := q.Fail(&Item{name: name}, "corrupt queue file: "+err.Error()); ferr != nil {
@@ -218,10 +308,16 @@ func (q *Queue) Fail(it *Item, reason string) error {
 	return syncDir(filepath.Join(q.dir, failedDir))
 }
 
-// Count returns the number of messages in pending/ or failed/.
+// Len returns the number of messages in pending/ or failed/.
+func (q *Queue) Len(sub string) (int, error) {
+	names, err := q.list(sub)
+	return len(names), err
+}
+
+// Count is Len for logging, where a read error just shows as 0.
 func (q *Queue) Count(sub string) int {
-	names, _ := q.list(sub)
-	return len(names)
+	n, _ := q.Len(sub)
+	return n
 }
 
 func writeFileSync(path string, data []byte) error {
@@ -238,6 +334,28 @@ func writeFileSync(path string, data []byte) error {
 		return err
 	}
 	return f.Close()
+}
+
+// mkdirAllSync is os.MkdirAll, plus an fsync of the parent of each directory
+// it creates, so a new DATA_DIR itself survives a power loss.
+func mkdirAllSync(dir string) error {
+	var created []string
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil || filepath.Dir(d) == d {
+			break
+		}
+		created = append(created, d)
+	}
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, d := range created {
+		if err := syncDir(filepath.Dir(d)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func syncDir(dir string) error {
