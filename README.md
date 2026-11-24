@@ -104,13 +104,23 @@ back, each node drains its backlog to its parent, oldest first.
 
 ### `POST /1/messages.json` (Pushover API drop-in)
 
-Same request and response format as the real Pushover API. JSON, form, and
-multipart bodies are all accepted; multipart (attachments) is forwarded
-byte-for-byte. Point any client that lets you change the Pushover URL at
-`http://pushover-queue:8080/1/messages.json`. Requests missing
-`token`/`user`/`message` are rejected immediately with `400`, so the queue
-doesn't fill with messages that can never be delivered. Fields must be in the
-body; query parameters are ignored.
+Same request and response format as the real Pushover API. Point any client
+that lets you change the Pushover URL at
+`http://pushover-queue:8080/1/messages.json`. The three body types Pushover
+accepts are all handled the same way:
+
+| Content-Type | Typical client |
+|---|---|
+| `application/x-www-form-urlencoded` | `curl -d` / `--data-urlencode`, most HTTP libraries |
+| `multipart/form-data` | `curl --form-string` / `-F` (needed for binary attachments) |
+| `application/json` | Uptime Kuma (below) |
+
+Requests missing `token`/`user`/`message` are rejected immediately with
+`400`, so the queue doesn't fill with messages that can never be delivered.
+If there is no `timestamp`, the time of receipt is added. Multipart bodies
+otherwise keep their exact bytes, attachments included: the `timestamp` is
+added as one extra part. Fields must be in the body; query parameters are
+ignored, as in Pushover's API.
 
 #### Uptime Kuma
 

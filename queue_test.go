@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -213,6 +216,89 @@ func TestPushoverEndpoint(t *testing.T) {
 	v, _ := url.ParseQuery(string(it.Body))
 	if v.Get("token") != "t" || v.Get("user") != "u" || v.Get("timestamp") != "42" || v.Get("message") != "hi" {
 		t.Fatalf("stored body = %s", it.Body)
+	}
+}
+
+// multipartBody builds a body like curl --form-string ... -F attachment=@file.
+func multipartBody(t *testing.T, fields map[string]string, attachment []byte) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for _, k := range []string{"token", "user", "message", "timestamp"} {
+		if v, ok := fields[k]; ok {
+			mw.WriteField(k, v)
+		}
+	}
+	if attachment != nil {
+		fw, _ := mw.CreateFormFile("attachment", "image.png")
+		fw.Write(attachment)
+	}
+	mw.Close()
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+func TestPushoverEndpointMultipart(t *testing.T) {
+	q, _ := OpenQueue(t.TempDir())
+	h := (&Server{Queue: q, Log: discard, Now: func() time.Time { return time.Unix(42, 0) }}).Routes()
+	post := func(body []byte, ct string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/1/messages.json", bytes.NewReader(body))
+		req.Header.Set("Content-Type", ct)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	// Binary data that contains "--" and CRLFs, as an image might.
+	attachment := []byte("\x89PNG\r\n--\x00\xff\r\n\r\nmessage=nope")
+
+	// Missing fields are refused up front, as for JSON and form bodies.
+	body, ct := multipartBody(t, map[string]string{"user": "u", "message": "hi"}, attachment)
+	if rec := post(body, ct); rec.Code != 400 || !strings.Contains(rec.Body.String(), "missing required field(s): token") {
+		t.Fatalf("missing token: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(body, "multipart/form-data"); rec.Code != 400 || !strings.Contains(rec.Body.String(), "boundary") {
+		t.Fatalf("no boundary: %d %s", rec.Code, rec.Body)
+	}
+	if q.Count(pendingDir) != 0 {
+		t.Fatal("invalid request was queued")
+	}
+
+	// No timestamp: one part is added before the closing delimiter and every
+	// original part, attachment included, keeps its exact bytes.
+	body, ct = multipartBody(t, map[string]string{"token": "t", "user": "u", "message": "hi"}, attachment)
+	if rec := post(body, ct); rec.Code != 200 {
+		t.Fatalf("valid: %d %s", rec.Code, rec.Body)
+	}
+	it, _ := q.Peek()
+	if it.ContentType != ct {
+		t.Fatalf("content type = %q, want %q", it.ContentType, ct)
+	}
+	_, params, _ := mime.ParseMediaType(ct)
+	closing := "--" + params["boundary"] + "--"
+	if !bytes.HasPrefix(it.Body, body[:bytes.LastIndex(body, []byte(closing))]) ||
+		!bytes.HasSuffix(it.Body, body[bytes.LastIndex(body, []byte(closing)):]) {
+		t.Fatalf("original parts changed:\n%q", it.Body)
+	}
+	req := httptest.NewRequest("POST", "/", bytes.NewReader(it.Body))
+	req.Header.Set("Content-Type", it.ContentType)
+	if err := req.ParseMultipartForm(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if got := req.MultipartForm.Value; len(got["timestamp"]) != 1 || got["timestamp"][0] != "42" || req.FormValue("message") != "hi" {
+		t.Fatalf("stored fields = %v", got)
+	}
+	f, _, _ := req.FormFile("attachment")
+	if got, _ := io.ReadAll(f); !bytes.Equal(got, attachment) {
+		t.Fatalf("attachment = %q", got)
+	}
+	q.Remove(it)
+
+	// A client-supplied timestamp is kept and the body is stored unchanged.
+	body, ct = multipartBody(t, map[string]string{"token": "t", "user": "u", "message": "hi", "timestamp": "7"}, nil)
+	if rec := post(body, ct); rec.Code != 200 {
+		t.Fatalf("with timestamp: %d %s", rec.Code, rec.Body)
+	}
+	if it, _ := q.Peek(); !bytes.Equal(it.Body, body) {
+		t.Fatalf("body changed:\n%q", it.Body)
 	}
 }
 
