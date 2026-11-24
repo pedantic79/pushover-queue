@@ -176,9 +176,17 @@ image's `HEALTHCHECK` (`/pushover-queue healthcheck`).
 
 ```sh
 docker compose up -d                       # see docker-compose.yml
-# or build multi-arch and push:
+# or pull the prebuilt multi-arch image (linux/amd64, linux/arm64):
+docker pull ghcr.io/pedantic79/pushover-queue:latest
+# or build multi-arch and push yourself:
 docker buildx build --platform linux/amd64,linux/arm64 -t you/pushover-queue:latest --push .
 ```
+
+GitHub Actions (`.github/workflows/docker.yml`) runs the tests and builds the
+image for both architectures on every push and pull request. Pushes to `main`
+publish `ghcr.io/pedantic79/pushover-queue:latest` and `:sha-<commit>`. Tags
+like `v1.2.3` also publish `:1.2.3` and `:1.2`. Pull requests build the image
+but don't push it.
 
 The container runs as uid 65532. A named volume (as in `docker-compose.yml`)
 gets the right ownership automatically. If you use a bind mount instead, run
