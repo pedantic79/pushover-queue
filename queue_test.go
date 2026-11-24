@@ -437,6 +437,38 @@ func TestBurstReusesOneConnection(t *testing.T) {
 	}
 }
 
+// Pushover parses the body by Content-Type only, so JSON labelled as a form
+// is rejected. Uptime Kuma's webhook Custom Body is labelled that way unless
+// Additional Headers sets Content-Type, so the error names the fix.
+func TestPushoverEndpointJSONLabelledAsForm(t *testing.T) {
+	q, _ := OpenQueue(t.TempDir())
+	h := (&Server{Queue: q, Log: discard, Now: func() time.Time { return time.Unix(42, 0) }}).Routes()
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/1/messages.json", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := post("{\n  \"token\": \"t\",\n  \"user\": \"u\",\n  \"message\": \"Pushover Queue Testing\",\n  \"priority\": 1,\n  \"sound\": \"siren\"\n}\n")
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "missing required field(s): token, user, message; the body is JSON, so send it with Content-Type: application/json") {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	if q.Count(pendingDir) != 0 {
+		t.Fatal("JSON labelled as a form was queued")
+	}
+
+	// An incomplete form that isn't JSON gets the plain error.
+	if rec := post("{x=1&user=u&message=hi"); rec.Code != 400 || strings.Contains(rec.Body.String(), "the body is JSON") {
+		t.Fatalf("form starting with {: %d %s", rec.Code, rec.Body)
+	}
+	// A valid form body that happens to start with "{" is accepted.
+	if rec := post("{x=1&token=t&user=u&message=hi"); rec.Code != 200 {
+		t.Fatalf("form starting with {: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestUserAgent(t *testing.T) {
 	for _, tc := range []struct{ client, want string }{
 		{"", "pushover-queue"},

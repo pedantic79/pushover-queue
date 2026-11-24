@@ -96,6 +96,13 @@ func (s *Server) handlePushover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if msg := checkRequired(fields.Get); msg != "" {
+			// Rejected like Pushover does, which parses by Content-Type
+			// only. Name the likely cause: a JSON body sent without
+			// Content-Type: application/json, as Uptime Kuma's webhook
+			// Custom Body is unless Additional Headers sets it.
+			if isJSONObject(body) {
+				msg += "; the body is JSON, so send it with Content-Type: application/json"
+			}
 			pushoverError(w, http.StatusBadRequest, id, msg)
 			return
 		}
@@ -229,4 +236,11 @@ func newID() string {
 	b := make([]byte, 16)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// isJSONObject reports whether body, ignoring surrounding whitespace, is a
+// single valid JSON object.
+func isJSONObject(body []byte) bool {
+	b := bytes.TrimSpace(body)
+	return len(b) > 0 && b[0] == '{' && json.Valid(b)
 }

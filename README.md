@@ -134,7 +134,12 @@ custom body that builds the Pushover request itself:
   loopback port and Uptime Kuma on `network_mode: host`, or
   `http://pushover-queue:8080/1/messages.json` on a shared Docker network
 - **Request Body**: Custom Body
-- **Additional Headers**: `{"Content-Type": "application/json"}`
+- **Additional Headers**: `{"Content-Type": "application/json"}`. Required:
+  Uptime Kuma sends the Custom Body without a Content-Type of its own, so its
+  HTTP client labels it `application/x-www-form-urlencoded`. Like Pushover,
+  the queue parses the body by its Content-Type, so a JSON body labelled as a
+  form is rejected with `400` (the error says to send
+  `Content-Type: application/json`).
 - **Custom Body**:
 
   ```liquid
